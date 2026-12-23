@@ -1,0 +1,21 @@
+# redotap 설정. 이 파일을 redotap.conf 로 복사해 고친다.
+# 비밀번호를 여기에 적으면 파일 권한이 600 이어야 한다 (chmod 600 redotap.conf).
+# 파일 경로가 상대 경로면 이 파일이 있는 디렉토리 기준이다.
+
+# Debezium 이 접속하는 포트 (커넥터의 openlogreplicator.port)
+port=50917
+
+# DB 접속. 기동할 때 사전을 읽는 데 쓴다.
+db.url=jdbc:oracle:thin:@//localhost:1521/o19c
+db.user=cdc
+# 비우면 환경 변수 REDOTAP_DB_PASSWORD 에서 받는다. 환경 변수가 있으면 그쪽이 우선이다.
+db.password=
+
+# 내보낼 테이블의 소유자. 여럿이면 쉼표로 나눈다.
+owners=DBZTEST
+
+# 읽을 온라인 로그 파일. 지금 쓰이고 있는 파일 하나를 적는다.
+redo.file=/app/oracle/oradata/O19C/redo01.log
+
+# 받는 쪽이 확인한 마지막 위치를 적는 파일
+checkpoint.file=work/redotap.chk

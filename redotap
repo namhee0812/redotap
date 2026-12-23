@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# redotap 실행 스크립트. 이 파일이 있는 디렉토리에서 설정(redotap.conf)과 jar 를 찾는다.
+#
+#   ./redotap            서버를 이 터미널에서 띄운다 (Ctrl-C 로 정지)
+#   ./redotap start      서버를 뒤에서 띄운다. 로그는 work/redotap.log
+#   ./redotap stop       start 로 띄운 서버를 내린다
+#   ./redotap status     start 로 띄운 서버가 떠 있는지
+#   ./redotap <명령> ..  진단 명령을 그대로 넘긴다 (header, scan, records, txns, dict, rows, events)
+#
+# 설정 파일을 바꾸려면 REDOTAP_CONF, JDK 를 바꾸려면 JAVA_HOME 을 준다.
+set -u
+
+HOME_DIR=$(cd "$(dirname "$0")" && pwd)
+CONF=${REDOTAP_CONF:-$HOME_DIR/redotap.conf}
+WORK=$HOME_DIR/work
+PID_FILE=$WORK/redotap.pid
+LOG_FILE=$WORK/redotap.log
+
+fail() { echo "redotap: $1" >&2; exit 1; }
+
+if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+  JAVA=$JAVA_HOME/bin/java
+elif [ -x "$HOME_DIR/jdk/bin/java" ]; then
+  JAVA=$HOME_DIR/jdk/bin/java
+else
+  JAVA=$(command -v java) || fail "java not found: set JAVA_HOME or put a JDK 17 in $HOME_DIR/jdk"
+fi
+
+JAR=$HOME_DIR/redotap.jar
+[ -f "$JAR" ] || JAR=$(ls "$HOME_DIR"/target/redotap-*.jar 2>/dev/null | grep -v original | head -1)
+[ -n "$JAR" ] && [ -f "$JAR" ] || fail "redotap.jar not found in $HOME_DIR (build with ./mvnw package)"
+
+# pid 파일의 프로세스가 이 jar 로 뜬 것일 때만 떠 있다고 본다.
+running() {
+  [ -f "$PID_FILE" ] || return 1
+  local pid
+  pid=$(cat "$PID_FILE")
+  case "$pid" in ''|*[!0-9]*) return 1;; esac
+  kill -0 "$pid" 2>/dev/null && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "redotap"
+}
+
+case "${1:-run}" in
+  run)
+    [ -f "$CONF" ] || fail "config file not found: $CONF (copy redotap.conf.example)"
+    exec "$JAVA" -jar "$JAR" serve "$CONF"
+    ;;
+  start)
+    [ -f "$CONF" ] || fail "config file not found: $CONF (copy redotap.conf.example)"
+    running && fail "already running, pid $(cat "$PID_FILE")"
+    mkdir -p "$WORK" || fail "cannot create $WORK"
+    nohup "$JAVA" -jar "$JAR" serve "$CONF" >> "$LOG_FILE" 2>&1 < /dev/null &
+    echo $! > "$PID_FILE"
+    sleep 1
+    running || { tail -5 "$LOG_FILE" >&2; fail "did not start, see $LOG_FILE"; }
+    echo "started, pid $(cat "$PID_FILE"), log $LOG_FILE"
+    ;;
+  stop)
+    running || { echo "not running"; exit 0; }
+    kill "$(cat "$PID_FILE")"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do running || break; sleep 0.5; done
+    running && fail "still running, pid $(cat "$PID_FILE")"
+    rm -f "$PID_FILE"
+    echo "stopped"
+    ;;
+  status)
+    if running; then echo "running, pid $(cat "$PID_FILE")"; else echo "not running"; exit 3; fi
+    ;;
+  *)
+    exec "$JAVA" -jar "$JAR" "$@"
+    ;;
+esac

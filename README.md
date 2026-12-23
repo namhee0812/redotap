@@ -28,13 +28,15 @@ Debezium Oracle 커넥터의 OpenLogReplicator 어댑터(`database.connection.ad
 
 ## 설치
 
-정해진 위치는 없다. 디렉토리 하나에 JDK 와 jar 를 둔다. 예:
+디렉토리 하나에 아래 파일을 둔다. 위치는 어디든 된다.
 
 ```
 /home/oracle/redotap/
-  jdk/            JDK 17 을 푼 것
-  redotap.jar     빌드한 jar
-  work/           체크포인트 파일과 로그 (직접 만든다)
+  redotap         실행 스크립트 (저장소 최상위의 것)
+  redotap.jar     빌드한 jar (target/redotap-0.1.0-SNAPSHOT.jar 를 이 이름으로)
+  redotap.conf    설정 (redotap.conf.example 을 복사해 고친다)
+  jdk/            JDK 17 을 푼 것. JAVA_HOME 이나 PATH 에 JDK 17 이 있으면 없어도 된다
+  work/           로그, pid 파일, 체크포인트 파일 (스크립트가 만든다)
 ```
 
 ## DB 쪽 준비
@@ -73,34 +75,36 @@ OpenLogReplicator 용으로 권한을 준 계정이면 사전 테이블 권한�
 
 대상 테이블 자체에 대한 SELECT 권한은 redotap 에는 필요 없다 (Debezium 의 스냅샷에는 필요하다).
 
-### 비밀번호
+## 설정
 
-명령행으로 받지 않는다. 환경 변수 `REDOTAP_DB_PASSWORD` 로만 받는다.
+`redotap.conf` 는 `키=값` 줄로 된 파일이다. 모르는 키가 있으면 기동하지 않는다.
+
+| 키 | 내용 |
+|---|---|
+| `port` | Debezium 이 접속하는 포트 |
+| `db.url` | JDBC URL. 예: `jdbc:oracle:thin:@//localhost:1521/o19c` |
+| `db.user` | DB 계정 |
+| `db.password` | DB 비밀번호. 비우면 환경 변수 `REDOTAP_DB_PASSWORD` 에서 받는다. 환경 변수가 있으면 그쪽이 우선이다 |
+| `owners` | 내보낼 테이블의 소유자. 여럿이면 쉼표로 나눈다. 그 소유자의 테이블 전부가 대상이다 (테이블 단위 필터는 아직 없다) |
+| `redo.file` | 읽을 온라인 로그 파일. **지금 쓰이고 있는 파일 하나**를 적는다 |
+| `checkpoint.file` | 받는 쪽이 확인한 마지막 위치(`c_scn c_idx`)를 적는 파일 |
+
+- 파일에 비밀번호를 적으면 권한이 600 이어야 한다. 아니면 기동하지 않는다.
+- 파일 경로가 상대 경로면 설정 파일이 있는 디렉토리 기준이다.
+- 다른 설정 파일을 쓰려면 환경 변수 `REDOTAP_CONF` 에 경로를 준다.
 
 ## 실행
 
-설정 파일은 아직 없다. 전부 명령행 인자다.
-
-### 스트림 서버
-
 ```bash
-export REDOTAP_DB_PASSWORD=...   # 값은 셸 기록에 남지 않게 넣는다
-jdk/bin/java -jar redotap.jar serve <포트> <체크포인트 파일> <redo 파일> <JDBC URL> <DB 계정> <소유자>[,<소유자>...]
+./redotap            # 이 터미널에서 띄운다. Ctrl-C 로 정지
+./redotap start      # 뒤에서 띄운다. 로그는 work/redotap.log, pid 는 work/redotap.pid
+./redotap stop       # start 로 띄운 것을 내린다
+./redotap status     # 떠 있는지. 떠 있으면 종료 코드 0, 아니면 3
 ```
 
-예:
-
-```bash
-jdk/bin/java -jar redotap.jar serve 50917 work/redotap.chk \
-    /app/oracle/oradata/O19C/redo03.log jdbc:oracle:thin:@//localhost:1521/o19c cdc DBZTEST \
-    > work/redotap.log 2>&1 &
-```
-
-- `<redo 파일>` 은 **지금 쓰이고 있는 온라인 로그 하나**다. 그 파일을 처음부터 읽고, 끝에 닿으면 0.5초마다 새로 쓰인 부분을 이어 읽는다.
-- `<소유자>` 는 내보낼 테이블의 소유자다. 그 소유자의 테이블 전부가 대상이다. 테이블 단위 필터는 아직 없다.
-- 로그는 표준 오류로 나간다. 위 예처럼 파일로 돌린다.
-- 정지는 프로세스를 죽인다 (`kill <pid>`). 따로 정리할 것은 없다.
-- 체크포인트 파일에는 받는 쪽이 확인한 마지막 위치(`c_scn c_idx`)가 적힌다. 지금은 기록만 하고, 다시 읽는 위치는 받는 쪽이 보내는 값으로 정한다. 초기화하려면 파일을 지운다.
+- 기동하면 `redo.file` 을 처음부터 읽고, 끝에 닿으면 0.5초마다 새로 쓰인 부분을 이어 읽는다.
+- 정지할 때 따로 정리할 것은 없다.
+- 체크포인트 파일은 지금은 기록만 한다. 다시 읽는 위치는 받는 쪽이 보내는 값으로 정한다. 초기화하려면 파일을 지운다.
 
 ### Debezium 연결
 
@@ -131,19 +135,19 @@ OpenLogReplicator 와 다른 점:
 
 ### 진단 명령
 
-redo 파일 하나를 읽어 표준 출력으로 낸다. 서버 없이 동작을 확인할 때 쓴다.
+redo 파일 하나를 읽어 표준 출력으로 낸다. 서버 없이 동작을 확인할 때 쓴다. 이 명령들은 설정 파일을 읽지 않고, DB 비밀번호를 환경 변수 `REDOTAP_DB_PASSWORD` 로만 받는다.
 
 ```bash
-java -jar redotap.jar header  <redo 파일>      # 파일 헤더
-java -jar redotap.jar scan    <redo 파일>      # 블록 검사
-java -jar redotap.jar records <redo 파일>      # 레코드 통계
-java -jar redotap.jar txns    <redo 파일>      # 조립한 트랜잭션
-java -jar redotap.jar dict    <JDBC URL> <DB 계정> <소유자>[,...] [SCN]               # 읽은 사전
-java -jar redotap.jar rows    <redo 파일> <JDBC URL> <DB 계정> <소유자>[,...] [SCN]   # 풀어낸 행
-java -jar redotap.jar events  <redo 파일> <JDBC URL> <DB 계정> <소유자>[,...] [SCN]   # 보낼 메시지(JSON)
+./redotap header  <redo 파일>      # 파일 헤더
+./redotap scan    <redo 파일>      # 블록 검사
+./redotap records <redo 파일>      # 레코드 통계
+./redotap txns    <redo 파일>      # 조립한 트랜잭션
+./redotap dict    <JDBC URL> <DB 계정> <소유자>[,...] [SCN]               # 읽은 사전
+./redotap rows    <redo 파일> <JDBC URL> <DB 계정> <소유자>[,...] [SCN]   # 풀어낸 행
+./redotap events  <redo 파일> <JDBC URL> <DB 계정> <소유자>[,...] [SCN]   # 보낼 메시지(JSON)
 ```
 
-`[SCN]` 은 사전을 읽을 시점이다. 생략하면 현재 SCN 이다. 파일 안에서 DDL 이 일어난 테이블을 맞게 풀려면 그 파일의 첫 SCN 을 준다 (`header` 출력에 있다). `serve` 는 항상 파일의 첫 SCN 으로 읽는다.
+`[SCN]` 은 사전을 읽을 시점이다. 생략하면 현재 SCN 이다. 파일 안에서 DDL 이 일어난 테이블을 맞게 풀려면 그 파일의 첫 SCN 을 준다 (`header` 출력에 있다). 서버는 항상 파일의 첫 SCN 으로 읽는다.
 
 ## 메시지 형식
 
@@ -191,7 +195,7 @@ redo 에 기록되지 않은 컬럼은 `before`, `after` 에 넣지 않는다. N
 | 지역 이름으로 저장된 시간대 (`Asia/Seoul` 등) | 시각은 맞고 시간대는 `+00:00` 으로 나온다 |
 | DDL 전에 시작해 DDL 뒤에 커밋한 트랜잭션 | DDL 뒤의 구조로 풀린다 |
 | 1582년 이전 날짜 중 지금 달력에 없는 날짜 | 그 값을 빼고 내보낸다 |
-| 테이블 단위 필터, 설정 파일, 관리용 API, 인증 | 없다 |
+| 테이블 단위 필터, 관리용 API, 인증 | 없다 |
 | 최소 보충 로깅이 꺼진 DB | 확인하지 않았다. 여러 조각으로 기록된 행을 묶지 못한다 |
 | Oracle 19c 외의 버전, 빅 엔디안 플랫폼 | 확인하지 않았다 |
 

@@ -10,6 +10,7 @@ import io.redotap.stream.RedoFileSource;
 import io.redotap.stream.StreamServer;
 import java.net.ServerSocket;
 import io.redotap.cli.RowsCommand;
+import io.redotap.cli.ServeConfig;
 import io.redotap.cli.TxnsCommand;
 import io.redotap.common.RedoFormatException;
 import io.redotap.common.Scn;
@@ -29,7 +30,7 @@ import java.util.function.Function;
 /** 진입점. */
 public final class Main {
 
-    private static final String PASSWORD_ENV = "REDOTAP_DB_PASSWORD";
+    private static final String PASSWORD_ENV = ServeConfig.PASSWORD_ENV;
 
     private Main() {
     }
@@ -110,8 +111,7 @@ public final class Main {
         err.println("                                    print committed row changes (password from " + PASSWORD_ENV + ")");
         err.println("       redotap events <redo file> <jdbc url> <db user> <owner>[,<owner>...] [scn]");
         err.println("                                    print committed transactions as stream messages");
-        err.println("       redotap serve <port> <checkpoint file> <redo file> <jdbc url> <db user> <owner>[,<owner>...]");
-        err.println("                                    serve stream messages from one redo file, following it as it grows");
+        err.println("       redotap serve <config file>  serve stream messages as the config file says");
         return Outcome.EXIT_USAGE;
     }
 
@@ -161,22 +161,23 @@ public final class Main {
 
     /** 스트림 서버를 띄운다. 죽일 때까지 돌아오지 않는다. */
     private static int runServe(String[] args, PrintStream err, Function<String, String> env) {
-        if (args.length != 7) {
+        if (args.length != 2) {
             return usage(err);
         }
-        DbArgs db = dbArgs(new String[] {args[4], args[5], args[6]}, 0, err, env);
-        int port;
+        ServeConfig config;
         try {
-            port = Integer.parseInt(args[1]);
-        } catch (NumberFormatException e) {
-            return usage(err);
-        }
-        if (db == null) {
+            config = ServeConfig.load(Path.of(args[1]), env);
+        } catch (IOException e) {
+            err.println("error: cannot read " + args[1] + ": " + e);
+            return Outcome.EXIT_ERROR;
+        } catch (ServeConfig.InvalidConfigException e) {
+            err.println("error: " + e.getMessage());
             return Outcome.EXIT_USAGE;
         }
-        MessageSource source = new RedoFileSource(Path.of(args[3]), db.url(), db.user(), db.password(), db.owners());
-        try (ServerSocket server = new ServerSocket(port)) {
-            new StreamServer(source, new Checkpoint(Path.of(args[2])), err).serve(server);
+        MessageSource source = new RedoFileSource(config.redoFile(), config.dbUrl(), config.dbUser(), config.dbPassword(),
+                config.owners());
+        try (ServerSocket server = new ServerSocket(config.port())) {
+            new StreamServer(source, new Checkpoint(config.checkpointFile()), err).serve(server);
             return Outcome.EXIT_OK;
         } catch (IOException e) {
             err.println("error: " + e);
