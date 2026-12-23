@@ -7,8 +7,8 @@ import io.redotap.dict.SysCol;
 import io.redotap.dict.SysDictionary;
 import io.redotap.dict.TableMap;
 import io.redotap.output.DictionaryTracker;
-import io.redotap.output.RowAssembler;
 import io.redotap.output.RowChange;
+import io.redotap.output.RowPipeline;
 import io.redotap.output.RowStats;
 import io.redotap.output.ValueDecoder;
 import io.redotap.parser.RedoRecord;
@@ -36,10 +36,8 @@ public final class RowsCommand {
 
     private final SysDictionary dict;
     private final List<String> owners;
-    private final RowAssembler rows;
+    private final RowPipeline rows;
     private final ValueDecoder decoder;
-    private final DictionaryTracker tracker;
-    private long dictionaryRebuilds;
     private long decodeErrors;
     private long valuesWithoutColumn;
     private long unsupportedTypeValues;
@@ -47,9 +45,8 @@ public final class RowsCommand {
     private RowsCommand(SysDictionary dict, List<String> owners, ValueDecoder decoder) {
         this.dict = dict;
         this.owners = owners;
-        this.rows = new RowAssembler(TableMap.build(dict, (owner, name) -> true));
+        this.rows = new RowPipeline(dict, decoder.databaseCharset(), owners);
         this.decoder = decoder;
-        this.tracker = new DictionaryTracker(dict, decoder.databaseCharset(), owners);
     }
 
     /** DB 에서 사전과 문자셋을 읽고 접속을 닫는다. scn 이 NULL 이면 현재 SCN 으로 읽는다. */
@@ -78,15 +75,9 @@ public final class RowsCommand {
             for (RedoRecord record : lwn.records()) {
                 assembler.add(record);
                 for (Transaction tx : committed) {
-                    List<RowChange> changes = rows.assemble(tx);
-                    for (RowChange row : changes) {
+                    for (RowChange row : rows.process(tx)) {
                         // 사전 테이블의 행은 표시를 달리해 낸다.
                         printRow(out, err, tx, row, DictionaryTracker.isSystemTable(row.table()) ? "S" : "");
-                    }
-                    // 사전을 읽은 시점까지의 변경은 읽은 사전에 이미 들어 있다.
-                    if (tx.commitScn() > dict.scn() && tracker.apply(changes)) {
-                        rows.tables(TableMap.build(dict, (o, n) -> true));
-                        dictionaryRebuilds++;
                     }
                 }
                 committed.clear();
@@ -97,6 +88,7 @@ public final class RowsCommand {
             DictCommand.print(dict, TableMap.build(dict, (o, n) -> !o.equals(DictionaryLoader.SYSTEM_OWNER)), s);
             s.println("dict_final_end");
             TxnsCommand.printStats(s, assembler.stats());
+            DictionaryTracker tracker = rows.tracker();
             printStats(s);
             s.println("dict_rows_inserted\t" + tracker.rowsInserted);
             s.println("dict_rows_updated\t" + tracker.rowsUpdated);
@@ -104,7 +96,7 @@ public final class RowsCommand {
             s.println("dict_rows_unchanged\t" + tracker.rowsUnchanged);
             s.println("dict_rows_not_held\t" + tracker.rowsNotHeld);
             s.println("dict_rows_failed\t" + tracker.rowsFailed);
-            s.println("dict_rebuilds\t" + dictionaryRebuilds);
+            s.println("dict_rebuilds\t" + rows.rebuilds());
         }, out, err);
         out.flush();
         int ownerCode = DictCommand.checkOwners(dict, owners, err);

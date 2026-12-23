@@ -8,11 +8,17 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
+import java.time.DateTimeException;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.HexFormat;
 import java.util.Map;
 
 /** 행에 저장된 바이트를 타입에 맞는 글로 푼다. NULL(길이 0)은 호출하는 쪽에서 가린다. */
 public final class ValueDecoder {
+
+    /** 지역 번호로 저장된 시간대를 UTC 로 낸 횟수. */
+    public long regionZonesAsUtc;
 
     public static final int TYPE_VARCHAR2 = 1;
     public static final int TYPE_NUMBER = 2;
@@ -187,6 +193,84 @@ public final class ValueDecoder {
         boolean negative = days < 0 || h < 0 || m < 0 || s < 0 || nanos < 0;
         return (negative ? "-" : "+") + Math.abs(days) + String.format(" %02d:%02d:%02d.%09d", Math.abs(h), Math.abs(m),
                 Math.abs(s), Math.abs(nanos));
+    }
+
+    /**
+     * 값을 JSON 표기로 바꾼다. 숫자는 JSON 숫자, 날짜와 시각은 UTC 기준 epoch 나노초,
+     * 시간대가 있는 시각은 "나노초,시간대" 문자열, RAW 는 16진수 문자열이다.
+     */
+    public String json(SysCol column, byte[] value) throws RedoFormatException {
+        return switch (column.type()) {
+            case TYPE_VARCHAR2, TYPE_CHAR -> quote(text(value, column.charsetForm() == CHARSET_FORM_NATIONAL ? national : database));
+            case TYPE_NUMBER -> numberOrText(number(value));
+            case TYPE_DATE -> epochNanos(value, 7, column).toString();
+            case TYPE_TIMESTAMP, TYPE_TIMESTAMP_LTZ -> epochNanos(value, value.length == 7 ? 7 : 11, column).toString();
+            case TYPE_TIMESTAMP_TZ -> quote(epochNanos(value, 13, column) + "," + zone(value));
+            case TYPE_RAW -> quote(HexFormat.of().formatHex(value));
+            case TYPE_BINARY_FLOAT -> numberOrText(Float.toString(Float.intBitsToFloat((int) binary(value, 4, column))));
+            case TYPE_BINARY_DOUBLE -> numberOrText(Double.toString(Double.longBitsToDouble(binary(value, 8, column))));
+            case TYPE_INTERVAL_YM -> quote(intervalYm(value, column));
+            case TYPE_INTERVAL_DS -> quote(intervalDs(value, column).replace(' ', ','));
+            default -> throw new RedoFormatException("unsupported column type " + column.type() + ": " + column.name());
+        };
+    }
+
+    /** 무한대와 NaN 은 JSON 숫자가 아니라서 문자열로 낸다. */
+    private static String numberOrText(String n) {
+        return n.endsWith("Infinity") || n.equals("NaN") ? quote(n) : n;
+    }
+
+    /** 저장된 연월일시분초를 UTC 로 보고 센다. 기원전은 저장된 연도에 1 을 더해야 천문학적 연도다. */
+    private static BigInteger epochNanos(byte[] v, int length, SysCol column) throws RedoFormatException {
+        if (v.length != length) {
+            throw new RedoFormatException("column " + column.name() + " of type " + column.type() + " has " + v.length
+                    + " bytes, expected " + length);
+        }
+        int year = ((v[0] & 0xFF) - 100) * 100 + ((v[1] & 0xFF) - 100);
+        long seconds;
+        try {
+            seconds = LocalDateTime.of(year < 0 ? year + 1 : year, v[2] & 0xFF, v[3] & 0xFF, (v[4] & 0xFF) - 1,
+                    (v[5] & 0xFF) - 1, (v[6] & 0xFF) - 1).toEpochSecond(ZoneOffset.UTC);
+        } catch (DateTimeException e) {
+            throw new RedoFormatException("column " + column.name() + " has an invalid date: " + HexFormat.of().formatHex(v));
+        }
+        long nanos = length >= 11 ? ByteBuffer.wrap(v, 7, 4).getInt() & 0xFFFF_FFFFL : 0;
+        return BigInteger.valueOf(seconds).multiply(BigInteger.valueOf(1_000_000_000L)).add(BigInteger.valueOf(nanos));
+    }
+
+    /** 오프셋은 "+09:00" 모양이다. 지역 번호로 저장된 시간대는 이름을 알 수 없어 UTC 로 내고 센다. */
+    private String zone(byte[] v) {
+        int h = v[11] & 0xFF;
+        int m = v[12] & 0xFF;
+        if ((h & 0x80) != 0) {
+            regionZonesAsUtc++;
+            return "+00:00";
+        }
+        boolean negative = h - 20 < 0 || m - 60 < 0;
+        return String.format("%s%02d:%02d", negative ? "-" : "+", Math.abs(h - 20), Math.abs(m - 60));
+    }
+
+    /** JSON 문자열로 감싼다. */
+    public static String quote(String text) {
+        StringBuilder out = new StringBuilder(text.length() + 2).append('"');
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        out.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+                }
+            }
+        }
+        return out.append('"').toString();
     }
 
     /** DB 문자셋. */

@@ -3,6 +3,7 @@ package io.redotap;
 import io.redotap.cli.DictCommand;
 import io.redotap.cli.Outcome;
 import io.redotap.cli.RecordsCommand;
+import io.redotap.cli.EventsCommand;
 import io.redotap.cli.RowsCommand;
 import io.redotap.cli.TxnsCommand;
 import io.redotap.common.RedoFormatException;
@@ -49,7 +50,7 @@ public final class Main {
         if (args[0].equals("dict")) {
             return runDict(args, out, err, env);
         }
-        if (args[0].equals("rows")) {
+        if (args[0].equals("rows") || args[0].equals("events")) {
             return runRows(args, out, err, env);
         }
         if (args.length != 2 || !(args[0].equals("header") || args[0].equals("scan") || args[0].equals("records")
@@ -99,6 +100,8 @@ public final class Main {
         err.println("                                    print the dictionary (password from " + PASSWORD_ENV + ")");
         err.println("       redotap rows <redo file> <jdbc url> <db user> <owner>[,<owner>...] [scn]");
         err.println("                                    print committed row changes (password from " + PASSWORD_ENV + ")");
+        err.println("       redotap events <redo file> <jdbc url> <db user> <owner>[,<owner>...] [scn]");
+        err.println("                                    print committed transactions as stream messages");
         return Outcome.EXIT_USAGE;
     }
 
@@ -155,6 +158,10 @@ public final class Main {
         PrintStream utfOut = new PrintStream(new BufferedOutputStream(out, 1 << 16), false, StandardCharsets.UTF_8);
         PrintStream utfErr = new PrintStream(err, true, StandardCharsets.UTF_8);
         try {
+            if (args[0].equals("events")) {
+                EventsCommand events = EventsCommand.load(db.url(), db.user(), db.password(), db.owners(), db.scn());
+                return withRedoFile(args[1], utfOut, utfErr, file -> events.run(file, args[1], utfOut, utfErr));
+            }
             RowsCommand command = RowsCommand.load(db.url(), db.user(), db.password(), db.owners(), db.scn());
             return withRedoFile(args[1], utfOut, utfErr, file -> command.run(file, args[1], utfOut, utfErr));
         } catch (SQLException | RedoFormatException e) {
