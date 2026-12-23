@@ -1,5 +1,6 @@
 package io.redotap;
 
+import io.redotap.cli.DictCommand;
 import io.redotap.cli.Outcome;
 import io.redotap.cli.RecordsCommand;
 import io.redotap.cli.TxnsCommand;
@@ -10,9 +11,15 @@ import io.redotap.reader.RedoFileHeader;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.function.Function;
 
 /** 진입점. */
 public final class Main {
+
+    private static final String PASSWORD_ENV = "REDOTAP_DB_PASSWORD";
 
     private Main() {
     }
@@ -24,19 +31,23 @@ public final class Main {
     }
 
     static int run(String[] args, PrintStream out, PrintStream err) {
+        return run(args, out, err, System::getenv);
+    }
+
+    /** env 는 환경 변수 조회. 없는 이름에는 NULL 을 돌려준다. */
+    static int run(String[] args, PrintStream out, PrintStream err, Function<String, String> env) {
         if (args.length == 0) {
             // 버전은 jar 매니페스트에만 있어 클래스 디렉토리에서 실행하면 null 이다.
             String version = Main.class.getPackage().getImplementationVersion();
             out.println("redotap " + (version == null ? "(unknown version)" : version));
             return Outcome.EXIT_OK;
         }
+        if (args[0].equals("dict")) {
+            return runDict(args, out, err, env);
+        }
         if (args.length != 2 || !(args[0].equals("header") || args[0].equals("scan") || args[0].equals("records")
                 || args[0].equals("txns"))) {
-            err.println("usage: redotap header <redo file>   print the file header");
-            err.println("       redotap scan <redo file>     print the header and validate data blocks");
-            err.println("       redotap records <redo file>  print the header and record statistics");
-            err.println("       redotap txns <redo file>     print the header and assembled transactions");
-            return Outcome.EXIT_USAGE;
+            return usage(err);
         }
         try (RedoFile file = RedoFile.open(Path.of(args[1]))) {
             printHeader(file, out);
@@ -57,6 +68,41 @@ public final class Main {
             err.println("error: " + args[1] + ": " + e.getMessage());
             return Outcome.EXIT_ERROR;
         }
+    }
+
+    private static int usage(PrintStream err) {
+        err.println("usage: redotap header <redo file>   print the file header");
+        err.println("       redotap scan <redo file>     print the header and validate data blocks");
+        err.println("       redotap records <redo file>  print the header and record statistics");
+        err.println("       redotap txns <redo file>     print the header and assembled transactions");
+        err.println("       redotap dict <jdbc url> <db user> <owner>[,<owner>...] [scn]");
+        err.println("                                    print the dictionary (password from " + PASSWORD_ENV + ")");
+        return Outcome.EXIT_USAGE;
+    }
+
+    private static int runDict(String[] args, PrintStream out, PrintStream err, Function<String, String> env) {
+        if (args.length != 4 && args.length != 5) {
+            return usage(err);
+        }
+        List<String> owners = new ArrayList<>(new LinkedHashSet<>(List.of(args[3].split(","))));
+        owners.removeIf(String::isEmpty);
+        if (owners.isEmpty()) {
+            return usage(err);
+        }
+        Long scn = null;
+        if (args.length == 5) {
+            try {
+                scn = Long.parseLong(args[4]);
+            } catch (NumberFormatException e) {
+                return usage(err);
+            }
+        }
+        String password = env.apply(PASSWORD_ENV);
+        if (password == null || password.isEmpty()) {
+            err.println("error: " + PASSWORD_ENV + " is not set");
+            return Outcome.EXIT_USAGE;
+        }
+        return DictCommand.run(args[1], args[2], password, owners, scn, out, err);
     }
 
     private static void printHeader(RedoFile file, PrintStream out) {

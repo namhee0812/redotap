@@ -61,4 +61,36 @@ class MainTest {
         assertTrue(lines.contains(String.format("%-16s %s", "tx_committed", 1)));
         assertEquals("txns             complete", lines.get(lines.size() - 1));
     }
+
+    @Test
+    void dictRequiresPassword() {
+        for (String password : new String[] {null, ""}) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            ByteArrayOutputStream err = new ByteArrayOutputStream();
+            int code = Main.run(new String[] {"dict", "jdbc:oracle:thin:@//localhost:1/none", "u", "OWNER"},
+                    new PrintStream(out, true, StandardCharsets.UTF_8),
+                    new PrintStream(err, true, StandardCharsets.UTF_8), name -> password);
+
+            assertEquals(2, code);
+            assertEquals("", out.toString(StandardCharsets.UTF_8));
+            assertEquals(List.of("error: REDOTAP_DB_PASSWORD is not set"),
+                    err.toString(StandardCharsets.UTF_8).lines().toList());
+        }
+    }
+
+    @Test
+    void dictRejectsWrongArgumentCount() {
+        List<String[]> cases = List.of(
+                new String[] {"dict", "url", "user"},
+                new String[] {"dict", "url", "user", "OWNER", "1", "extra"});
+        for (String[] args : cases) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            ByteArrayOutputStream err = new ByteArrayOutputStream();
+            int code = Main.run(args, new PrintStream(out, true, StandardCharsets.UTF_8),
+                    new PrintStream(err, true, StandardCharsets.UTF_8), name -> "secret");
+
+            assertEquals(2, code);
+            assertTrue(err.toString(StandardCharsets.UTF_8).startsWith("usage: redotap header"));
+        }
+    }
 }
