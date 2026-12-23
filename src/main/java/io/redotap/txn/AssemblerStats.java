@@ -48,6 +48,10 @@ public final class AssemblerStats {
     public long encryptedVectors;
     /** DDL 벡터 수. */
     public long ddlVectors;
+    /** 그중 문장 하나를 온전히 담은 것의 수. */
+    public long ddlStatements;
+    /** 문장을 담았지만 열린 트랜잭션을 찾지 못해 버린 수. */
+    public long ddlWithoutTransaction;
     /** 지금 열려 있는 트랜잭션 수. */
     public long open;
 }

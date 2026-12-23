@@ -86,6 +86,23 @@ public final class TxRedo {
         return 15 + usn * 2;
     }
 
+    /**
+     * 24.1. 문장 하나를 담은 DDL. seq 와 count 가 둘 다 1 이면 온전한 문장이다.
+     * sql 뒤에 0 을 붙여 넣는다. obj 가 음수면 객체 번호 필드를 비운다.
+     */
+    public static byte[] ddl(int usn, int slot, long sqn, int type, int seq, int count, String owner, String name,
+            long obj, byte[] sql) {
+        ByteBuffer head = field(24);
+        head.putShort(4, (short) usn).putShort(6, (short) slot).putInt(8, (int) sqn).putShort(12, (short) type)
+                .putShort(14, (short) 2).putShort(18, (short) seq).putShort(20, (short) count);
+        byte[] text = java.util.Arrays.copyOf(sql, sql.length + 1);
+        byte[] none = new byte[0];
+        byte[] number = obj < 0 ? none : field(4).putInt(0, (int) obj).array();
+        return make(24, 1, 0, head.array(), owner.getBytes(java.nio.charset.StandardCharsets.US_ASCII), none, none, none,
+                none, none, text, owner.getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                name.getBytes(java.nio.charset.StandardCharsets.US_ASCII), none, number);
+    }
+
     private static byte[] make(int layer, int code, int cls, byte[]... fields) {
         return vector(32, layer, code, cls, 4, 5, CON_ID, 0, fields);
     }

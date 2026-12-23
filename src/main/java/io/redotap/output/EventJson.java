@@ -2,6 +2,7 @@ package io.redotap.output;
 
 import io.redotap.common.RedoFormatException;
 import io.redotap.common.Xid;
+import io.redotap.txn.TxDdl;
 import io.redotap.dict.SysCol;
 
 /**
@@ -63,6 +64,19 @@ public final class EventJson {
             values(out, row, row.after());
         }
         return out.append("}]}").toString();
+    }
+
+    /** DDL 문장 하나. num 은 트랜잭션 안에서의 순번. */
+    public String ddl(Head head, TxDdl ddl, long num) {
+        return open(head).append("{\"op\":\"ddl\",\"schema\":{\"owner\":").append(ValueDecoder.quote(text(ddl.owner())))
+                .append(",\"table\":").append(ValueDecoder.quote(text(ddl.name()))).append(",\"obj\":").append(ddl.obj())
+                .append("},\"num\":").append(num).append(",\"sql\":").append(ValueDecoder.quote(text(ddl.sql())))
+                .append("}]}").toString();
+    }
+
+    /** DB 문자셋의 바이트를 글로. */
+    public String text(byte[] bytes) {
+        return new String(bytes, decoder.databaseCharset());
     }
 
     private StringBuilder open(Head head) {

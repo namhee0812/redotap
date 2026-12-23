@@ -23,6 +23,19 @@ public final class TransactionAssembler {
 
     private final int majorVersion;
     private final Consumer<Transaction> onEnd;
+    private static final int DDL_FIELD_HEAD = 1;
+    private static final int DDL_FIELD_SQL = 8;
+    private static final int DDL_FIELD_OWNER = 9;
+    private static final int DDL_FIELD_NAME = 10;
+    private static final int DDL_FIELD_OBJ = 12;
+    private static final int DDL_HEAD_LENGTH = 22;
+    private static final int DDL_HEAD_USN = 4;
+    private static final int DDL_HEAD_SLOT = 6;
+    private static final int DDL_HEAD_SQN = 8;
+    private static final int DDL_HEAD_TYPE = 12;
+    private static final int DDL_HEAD_SEQ = 18;
+    private static final int DDL_HEAD_COUNT = 20;
+
     private final Map<Long, Transaction> open = new HashMap<>();
     private final Set<Long> rollbackWithoutTransactionSeen = new HashSet<>();
     private final AssemblerStats stats = new AssemblerStats();
@@ -118,7 +131,7 @@ public final class TransactionAssembler {
                 prev = null;
                 continue;
             } else if (op == OpCodes.DDL) {
-                stats.ddlVectors++;
+                ddl(cur);
                 prev = null;
                 continue;
             }
@@ -133,6 +146,34 @@ public final class TransactionAssembler {
     private static boolean isControl(int op) {
         return op == OpCodes.BEGIN || op == OpCodes.COMMIT || op == OpCodes.ROLLBACK_UNDO || op == OpCodes.ROLLBACK_UNDO_2
                 || op == OpCodes.DDL;
+    }
+
+    /**
+     * 문장 하나를 통째로 담은 벡터만 트랜잭션에 단다. 그 밖의 것(문장 없이 컬럼 정보만 담은 것 등)은 센다.
+     * 여러 벡터로 나뉜 문장은 실제 redo 에서 보지 못해 다루지 않는다.
+     */
+    private void ddl(ChangeVector v) throws RedoFormatException {
+        stats.ddlVectors++;
+        if (v.fieldCount() < DDL_FIELD_OBJ || v.fieldLength(DDL_FIELD_HEAD) < DDL_HEAD_LENGTH
+                || v.u16(DDL_FIELD_HEAD, DDL_HEAD_SEQ) != 1 || v.u16(DDL_FIELD_HEAD, DDL_HEAD_COUNT) != 1
+                || v.fieldLength(DDL_FIELD_SQL) < 2 || v.fieldLength(DDL_FIELD_OWNER) == 0
+                || v.fieldLength(DDL_FIELD_NAME) == 0) {
+            return;
+        }
+        stats.ddlStatements++;
+        Xid xid = new Xid(v.u16(DDL_FIELD_HEAD, DDL_HEAD_USN), v.u16(DDL_FIELD_HEAD, DDL_HEAD_SLOT),
+                v.u32(DDL_FIELD_HEAD, DDL_HEAD_SQN));
+        Transaction tx = find(xid, v);
+        if (tx == null) {
+            stats.ddlWithoutTransaction++;
+            return;
+        }
+        // 문장은 0 으로 끝난다.
+        tx.add(new TxDdl(v.u16(DDL_FIELD_HEAD, DDL_HEAD_TYPE),
+                v.bytes(DDL_FIELD_OWNER, 0, v.fieldLength(DDL_FIELD_OWNER)),
+                v.bytes(DDL_FIELD_NAME, 0, v.fieldLength(DDL_FIELD_NAME)),
+                v.fieldLength(DDL_FIELD_OBJ) >= 4 ? v.u32(DDL_FIELD_OBJ, 0) : 0,
+                v.bytes(DDL_FIELD_SQL, 0, v.fieldLength(DDL_FIELD_SQL) - 1)));
     }
 
     private static long key(int usn, int slot, int conId) {

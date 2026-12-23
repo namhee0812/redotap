@@ -94,7 +94,7 @@ public final class RedoLogSource implements MessageSource {
             pointSequence = header.sequence();
             ValueDecoder decoder = new ValueDecoder(charsets.database(), charsets.national());
             rows = new RowPipeline(dict, decoder.databaseCharset(), owners);
-            builder = new MessageBuilder(new EventJson(header.dbName(), decoder));
+            builder = new MessageBuilder(new EventJson(header.dbName(), decoder), owners);
             assembler = new TransactionAssembler(header.majorVersion(), tx -> {
                 if (!tx.rolledBack()) {
                     committed.add(tx);

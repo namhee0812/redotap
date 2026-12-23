@@ -12,6 +12,7 @@ public final class Transaction {
     private final int conId;
     private final long beginScn;
     private final List<TxOp> ops = new ArrayList<>();
+    private final List<TxDdl> ddls = new ArrayList<>();
     private long commitScn;
     private boolean rolledBack;
 
@@ -47,6 +48,15 @@ public final class Transaction {
     /** 남아 있는 연산. 부분 롤백으로 되돌려진 것은 빠져 있다. */
     public List<TxOp> ops() {
         return Collections.unmodifiableList(ops);
+    }
+
+    /** 이 트랜잭션에서 실행된 DDL 문장. 실행 순서다. */
+    public List<TxDdl> ddls() {
+        return Collections.unmodifiableList(ddls);
+    }
+
+    void add(TxDdl ddl) {
+        ddls.add(ddl);
     }
 
     void add(TxOp op) {

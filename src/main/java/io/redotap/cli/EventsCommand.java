@@ -67,7 +67,7 @@ public final class EventsCommand {
                 committed.add(tx);
             }
         });
-        MessageBuilder builder = new MessageBuilder(json);
+        MessageBuilder builder = new MessageBuilder(json, owners);
         LwnPass.Sink sink = lwn -> {
             long time = timeNanos(lwn.timestamp());
             for (RedoRecord record : lwn.records()) {

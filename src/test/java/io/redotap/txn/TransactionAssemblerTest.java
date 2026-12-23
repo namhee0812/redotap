@@ -210,4 +210,72 @@ class TransactionAssemblerTest {
 
         assertEquals(1, assembler.stats().blockAddressMismatch);
     }
+
+    private static byte[] sql(String text) {
+        return text.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    }
+
+    @Test
+    void ddlStatementIsAttachedToItsTransactionInOrder() throws Exception {
+        add(begin(2, 3, 7));
+        add(io.redotap.testutil.TxRedo.ddl(2, 3, 7, 9, 1, 1, "APP", "T_PK", 500, sql("create unique index t_pk on t(id)")));
+        add(io.redotap.testutil.TxRedo.ddl(2, 3, 7, 1, 1, 1, "APP", "T", 500, sql("create table t (id number)")));
+        add(commit(2, 3, 7, 0));
+        Transaction tx = ended.get(0);
+        assertEquals(2, tx.ddls().size());
+        assertEquals(9, tx.ddls().get(0).type());
+        assertEquals("T", new String(tx.ddls().get(1).name()));
+        assertEquals("APP", new String(tx.ddls().get(1).owner()));
+        assertEquals(500, tx.ddls().get(1).obj());
+        assertEquals("create table t (id number)", new String(tx.ddls().get(1).sql()));
+        assertEquals(0, tx.ops().size());
+        assertEquals(2, assembler.stats().ddlVectors);
+        assertEquals(2, assembler.stats().ddlStatements);
+    }
+
+    @Test
+    void ddlOfAnotherTransactionDoesNotLeak() throws Exception {
+        add(begin(2, 3, 7));
+        add(begin(4, 5, 9));
+        add(io.redotap.testutil.TxRedo.ddl(4, 5, 9, 12, 1, 1, "APP", "T", 500, sql("drop table t")));
+        add(commit(2, 3, 7, 0));
+        add(commit(4, 5, 9, 0));
+        assertEquals(0, ended.get(0).ddls().size());
+        assertEquals(1, ended.get(1).ddls().size());
+    }
+
+    @Test
+    void ddlWithoutOpenTransactionIsCounted() throws Exception {
+        add(io.redotap.testutil.TxRedo.ddl(2, 3, 7, 12, 1, 1, "APP", "T", 500, sql("drop table t")));
+        assertEquals(1, assembler.stats().ddlStatements);
+        assertEquals(1, assembler.stats().ddlWithoutTransaction);
+    }
+
+    @Test
+    void ddlVectorThatIsNotOneWholeStatementIsOnlyCounted() throws Exception {
+        add(begin(2, 3, 7));
+        add(io.redotap.testutil.TxRedo.ddl(2, 3, 7, 1, 1, 4, "APP", "T", 500, sql("x")));
+        add(io.redotap.testutil.TxRedo.ddl(2, 3, 7, 1, 2, 4, "APP", "T", 500, sql("x")));
+        add(io.redotap.testutil.TxRedo.ddl(2, 3, 7, 1, 1, 1, "APP", "T", 500, new byte[0]));
+        add(commit(2, 3, 7, 0));
+        assertEquals(0, ended.get(0).ddls().size());
+        assertEquals(3, assembler.stats().ddlVectors);
+        assertEquals(0, assembler.stats().ddlStatements);
+    }
+
+    @Test
+    void ddlWithoutObjectNumberGetsZero() throws Exception {
+        add(begin(2, 3, 7));
+        add(io.redotap.testutil.TxRedo.ddl(2, 3, 7, 1, 1, 1, "APP", "T", -1, sql("create table t (id number)")));
+        add(commit(2, 3, 7, 0));
+        assertEquals(0, ended.get(0).ddls().get(0).obj());
+    }
+
+    @Test
+    void ddlOfRolledBackTransactionStaysWithIt() throws Exception {
+        add(begin(2, 3, 7));
+        add(io.redotap.testutil.TxRedo.ddl(2, 3, 7, 12, 1, 1, "APP", "T", 500, sql("drop table t")));
+        add(commit(2, 3, 7, 0x04));
+        assertTrue(ended.get(0).rolledBack());
+    }
 }
