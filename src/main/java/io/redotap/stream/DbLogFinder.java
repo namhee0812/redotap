@@ -1,0 +1,73 @@
+package io.redotap.stream;
+
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * DB 의 뷰에서 로그 파일을 찾는다. 부를 때마다 접속한다. 로그가 바뀔 때만 부르므로 잦지 않다.
+ * thread 1 만 본다.
+ */
+public final class DbLogFinder implements LogFinder {
+
+    private static final String THIS_INCARNATION = "(SELECT RESETLOGS_CHANGE# FROM V$DATABASE)";
+    private static final String SQL_SEQUENCE_OF = "SELECT MAX(SEQUENCE#) FROM ("
+            + "SELECT SEQUENCE#, FIRST_CHANGE# FROM V$LOG WHERE THREAD# = 1 AND SEQUENCE# > 0"
+            + " UNION SELECT SEQUENCE#, FIRST_CHANGE# FROM V$ARCHIVED_LOG WHERE THREAD# = 1 AND DELETED = 'NO'"
+            + " AND NAME IS NOT NULL AND STANDBY_DEST = 'NO' AND RESETLOGS_CHANGE# = " + THIS_INCARNATION
+            + ") WHERE FIRST_CHANGE# <= ?";
+    private static final String SQL_ONLINE = "SELECT F.MEMBER FROM V$LOG L JOIN V$LOGFILE F ON F.GROUP# = L.GROUP#"
+            + " WHERE L.THREAD# = 1 AND L.SEQUENCE# = ? AND F.TYPE = 'ONLINE' ORDER BY F.MEMBER";
+    private static final String SQL_ARCHIVED = "SELECT NAME FROM V$ARCHIVED_LOG WHERE THREAD# = 1 AND SEQUENCE# = ?"
+            + " AND DELETED = 'NO' AND NAME IS NOT NULL AND STANDBY_DEST = 'NO' AND RESETLOGS_CHANGE# = "
+            + THIS_INCARNATION + " ORDER BY NAME";
+
+    private final String url;
+    private final String user;
+    private final String password;
+
+    public DbLogFinder(String url, String user, String password) {
+        this.url = url;
+        this.user = user;
+        this.password = password;
+    }
+
+    @Override
+    public long sequenceOf(long scn) throws SQLException {
+        try (Connection conn = DriverManager.getConnection(url, user, password);
+                PreparedStatement st = conn.prepareStatement(SQL_SEQUENCE_OF)) {
+            st.setLong(1, scn);
+            try (ResultSet rs = st.executeQuery()) {
+                rs.next();
+                long sequence = rs.getLong(1);
+                if (rs.wasNull()) {
+                    throw new SQLException("no online or archived log holds SCN " + scn);
+                }
+                return sequence;
+            }
+        }
+    }
+
+    @Override
+    public List<Path> find(long sequence) throws SQLException {
+        List<Path> out = new ArrayList<>();
+        try (Connection conn = DriverManager.getConnection(url, user, password)) {
+            for (String sql : new String[] {SQL_ONLINE, SQL_ARCHIVED}) {
+                try (PreparedStatement st = conn.prepareStatement(sql)) {
+                    st.setLong(1, sequence);
+                    try (ResultSet rs = st.executeQuery()) {
+                        while (rs.next()) {
+                            out.add(Path.of(rs.getString(1)));
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+}

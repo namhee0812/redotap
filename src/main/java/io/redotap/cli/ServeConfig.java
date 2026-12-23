@@ -18,15 +18,14 @@ import java.util.function.Function;
  *
  * @param port 받는 쪽이 접속하는 포트
  * @param checkpointFile 확인받은 위치를 적는 파일
- * @param redoFile 읽을 온라인 로그 파일
  * @param owners 내보낼 테이블의 소유자
  */
-public record ServeConfig(int port, Path checkpointFile, Path redoFile, String dbUrl, String dbUser, String dbPassword,
+public record ServeConfig(int port, Path checkpointFile, String dbUrl, String dbUser, String dbPassword,
         List<String> owners) {
 
     public static final String PASSWORD_ENV = "REDOTAP_DB_PASSWORD";
 
-    private static final Set<String> KEYS = Set.of("port", "checkpoint.file", "redo.file", "db.url", "db.user",
+    private static final Set<String> KEYS = Set.of("port", "checkpoint.file", "db.url", "db.user",
             "db.password", "owners");
 
     /** 설정이 잘못됐을 때. 메시지는 그대로 사용자에게 보여 준다. */
@@ -75,9 +74,8 @@ public record ServeConfig(int port, Path checkpointFile, Path redoFile, String d
             }
             checkPrivate(file);
         }
-        return new ServeConfig(port, base.resolve(required(p, file, "checkpoint.file")),
-                base.resolve(required(p, file, "redo.file")), required(p, file, "db.url"), required(p, file, "db.user"),
-                password, owners);
+        return new ServeConfig(port, base.resolve(required(p, file, "checkpoint.file")), required(p, file, "db.url"),
+                required(p, file, "db.user"), password, owners);
     }
 
     private static String required(Properties p, Path file, String key) throws InvalidConfigException {

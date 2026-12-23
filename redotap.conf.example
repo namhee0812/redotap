@@ -14,8 +14,5 @@ db.password=
 # 내보낼 테이블의 소유자. 여럿이면 쉼표로 나눈다.
 owners=DBZTEST
 
-# 읽을 온라인 로그 파일. 지금 쓰이고 있는 파일 하나를 적는다.
-redo.file=/app/oracle/oradata/O19C/redo01.log
-
-# 받는 쪽이 확인한 마지막 위치를 적는 파일
+# 받는 쪽이 확인한 위치와 다시 읽기 시작할 로그 시퀀스를 적는 파일
 checkpoint.file=work/redotap.chk

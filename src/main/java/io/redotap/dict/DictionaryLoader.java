@@ -112,6 +112,17 @@ public final class DictionaryLoader {
         return dict;
     }
 
+    /** DB 의 최소 보충 로깅 설정. YES, IMPLICIT, NO 중 하나다. */
+    public static String minimalSupplementalLogging(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement();
+                ResultSet rs = st.executeQuery("SELECT SUPPLEMENTAL_LOG_DATA_MIN FROM V$DATABASE")) {
+            if (!rs.next()) {
+                throw new SQLException("V$DATABASE returned no row");
+            }
+            return rs.getString(1);
+        }
+    }
+
     /** redo 에서 변경을 따라가는 사전 테이블. 전부 SYS 소유다. */
     public static final String SYSTEM_OWNER = "SYS";
     public static final List<String> SYSTEM_TABLES = List.of("USER$", "OBJ$", "TAB$", "COL$",

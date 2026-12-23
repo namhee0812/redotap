@@ -6,7 +6,11 @@ import io.redotap.cli.RecordsCommand;
 import io.redotap.cli.EventsCommand;
 import io.redotap.stream.Checkpoint;
 import io.redotap.stream.MessageSource;
-import io.redotap.stream.RedoFileSource;
+import io.redotap.stream.DbLogFinder;
+import io.redotap.stream.RedoLogSource;
+import io.redotap.dict.DictionaryLoader;
+import java.sql.Connection;
+import java.sql.DriverManager;
 import io.redotap.stream.StreamServer;
 import java.net.ServerSocket;
 import io.redotap.cli.RowsCommand;
@@ -174,12 +178,24 @@ public final class Main {
             err.println("error: " + e.getMessage());
             return Outcome.EXIT_USAGE;
         }
-        MessageSource source = new RedoFileSource(config.redoFile(), config.dbUrl(), config.dbUser(), config.dbPassword(),
-                config.owners());
-        try (ServerSocket server = new ServerSocket(config.port())) {
-            new StreamServer(source, new Checkpoint(config.checkpointFile()), err).serve(server);
+        try {
+            // 최소 보충 로깅이 없으면 여러 조각으로 기록된 행을 묶을 수 없다.
+            try (Connection conn = DriverManager.getConnection(config.dbUrl(), config.dbUser(), config.dbPassword())) {
+                String logging = DictionaryLoader.minimalSupplementalLogging(conn);
+                if (logging.equals("NO")) {
+                    err.println("error: minimal supplemental logging is off (ALTER DATABASE ADD SUPPLEMENTAL LOG DATA)");
+                    return Outcome.EXIT_ERROR;
+                }
+            }
+            Checkpoint checkpoint = new Checkpoint(config.checkpointFile());
+            MessageSource source = new RedoLogSource(
+                    new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()), checkpoint, config.dbUrl(),
+                    config.dbUser(), config.dbPassword(), config.owners(), err);
+            try (ServerSocket server = new ServerSocket(config.port())) {
+                new StreamServer(source, checkpoint, err).serve(server);
+            }
             return Outcome.EXIT_OK;
-        } catch (IOException e) {
+        } catch (IOException | SQLException e) {
             err.println("error: " + e);
             return Outcome.EXIT_ERROR;
         }

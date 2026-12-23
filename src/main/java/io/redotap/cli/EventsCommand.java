@@ -9,7 +9,7 @@ import io.redotap.output.RowPipeline;
 import io.redotap.output.ValueDecoder;
 import io.redotap.parser.RedoRecord;
 import io.redotap.reader.RedoFile;
-import io.redotap.stream.RedoFileSource;
+import io.redotap.stream.RedoLogSource;
 import io.redotap.txn.Transaction;
 import io.redotap.txn.TransactionAssembler;
 import java.io.IOException;
@@ -55,7 +55,7 @@ public final class EventsCommand {
     }
 
     static long timeNanos(long raw) {
-        return RedoFileSource.timeNanos(raw);
+        return RedoLogSource.timeNanos(raw);
     }
 
     /** 헤더 출력 뒤의 본문을 실행하고 종료 코드를 돌려준다. */

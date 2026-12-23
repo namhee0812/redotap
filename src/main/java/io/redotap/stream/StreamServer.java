@@ -1,6 +1,7 @@
 package io.redotap.stream;
 
 import io.redotap.common.RedoFormatException;
+import io.redotap.output.MessageBuilder.Message;
 import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
@@ -10,6 +11,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
+import java.util.ArrayDeque;
 
 /**
  * 스트림 서버. 한 번에 접속 하나만 받는다. 메시지는 4바이트 길이(리틀 엔디안)와 본문이다.
@@ -20,10 +22,15 @@ public final class StreamServer {
 
     /** 요청 하나의 길이 상한. 깨진 길이 값으로 메모리를 잡지 않기 위한 값이다. */
     private static final int MAX_REQUEST = 1 << 20;
+    private static final int MAX_UNCONFIRMED = 1 << 20;
 
     private final MessageSource source;
     private final Checkpoint checkpoint;
     private final PrintStream log;
+    /** 보냈지만 아직 확인받지 못한 트랜잭션의 (커밋 SCN, 시작 시퀀스). 보낸 순서다. */
+    private final ArrayDeque<long[]> sent = new ArrayDeque<>();
+    /** 접속을 닫으며 보내는 스레드를 멈추는 중. */
+    private volatile boolean closing;
 
     public StreamServer(MessageSource source, Checkpoint checkpoint, PrintStream log) {
         this.source = source;
@@ -84,7 +91,7 @@ public final class StreamServer {
                     }
                     case Proto.REQUEST_CONFIRM -> {
                         if (request.cScn() != null && request.cIdx() != null) {
-                            checkpoint.save(new Resume(request.cScn(), request.cIdx()));
+                            checkpoint.confirm(new Resume(request.cScn(), request.cIdx()), restartSequenceFor(request.cScn()));
                             confirms++;
                         }
                     }
@@ -100,31 +107,55 @@ public final class StreamServer {
         } finally {
             log.println("confirmations received on this connection: " + confirms);
             if (sender != null) {
+                closing = true;
                 sender.interrupt();
                 try {
                     sender.join();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
+                closing = false;
+            }
+            synchronized (sent) {
+                sent.clear();
             }
         }
     }
 
     private void send(Resume from, OutputStream out, Socket socket) {
-        long[] sent = {0};
+        long[] count = {0};
         try {
-            source.run(from, message -> {
-                writeFrame(out, message.json().getBytes(StandardCharsets.UTF_8));
-                sent[0]++;
+            source.run(from, new MessageSource.Sink() {
+                @Override
+                public void send(Message message) throws IOException {
+                    writeFrame(out, message.json().getBytes(StandardCharsets.UTF_8));
+                    count[0]++;
+                }
+
+                @Override
+                public void transactionSent(long commitScn, long restartSequence) {
+                    synchronized (sent) {
+                        // 같은 커밋 SCN 은 마지막 것만 둔다. 너무 쌓이면 더 넣지 않는다. 시작 시퀀스가 덜 앞으로 갈 뿐이다.
+                        if (!sent.isEmpty() && sent.peekLast()[0] == commitScn) {
+                            sent.pollLast();
+                        }
+                        if (sent.size() < MAX_UNCONFIRMED) {
+                            sent.addLast(new long[] {commitScn, restartSequence});
+                        }
+                    }
+                }
             });
         } catch (InterruptedException e) {
             // 접속이 끝나 멈춘 것이다.
         } catch (IOException e) {
             log.println("sending ended: " + e);
         } catch (RedoFormatException | SQLException | RuntimeException e) {
-            log.println("streaming stopped: " + e);
+            // 접속을 닫느라 인터럽트한 것이 DB 호출 도중에 걸리면 DB 오류로 나온다.
+            if (!closing) {
+                log.println("streaming stopped: " + e);
+            }
         } finally {
-            log.println("messages sent on this connection: " + sent[0]);
+            log.println("messages sent on this connection: " + count[0]);
             try {
                 // 읽는 쪽 스레드가 끝을 알게 한다.
                 socket.close();
@@ -132,6 +163,20 @@ public final class StreamServer {
                 // 이미 닫혔다.
             }
         }
+    }
+
+    /**
+     * 확인받은 커밋 SCN 보다 앞선 커밋 중 마지막 것의 시작 시퀀스. 그 로그부터 읽으면 확인받은 커밋 SCN 이후의
+     * 트랜잭션이 전부 온전히 나온다. 해당하는 것이 없으면 {@link Checkpoint#NO_SEQUENCE}.
+     */
+    private long restartSequenceFor(long confirmedScn) {
+        long sequence = Checkpoint.NO_SEQUENCE;
+        synchronized (sent) {
+            while (!sent.isEmpty() && sent.peekFirst()[0] < confirmedScn) {
+                sequence = sent.pollFirst()[1];
+            }
+        }
+        return sequence;
     }
 
     /** 접속이 프레임 경계에서 끝났으면 NULL. */

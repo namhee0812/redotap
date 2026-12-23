@@ -4,7 +4,7 @@ Oracle redo 로그를 직접 읽어 변경 데이터를 Debezium 으로 내보�
 
 Debezium Oracle 커넥터의 OpenLogReplicator 어댑터(`database.connection.adapter=olr`)가 쓰는 네트워크 프로토콜로 말한다. Debezium 은 수정하지 않는다.
 
-**상태: 개발 중.** 온라인 redo 파일 하나를 읽어 Debezium 클라이언트에 보내는 데까지 된다. 로그 스위치를 넘어 따라가기, 아카이브 로그, 재기동 복구, RAC, ASM 은 아직 없다. 아래 "되는 것과 안 되는 것"을 먼저 본다.
+**상태: 개발 중.** 온라인 redo 로그를 실시간으로 따라가며 Debezium 클라이언트에 보낸다. 로그 스위치를 넘어 다음 로그로 이어 읽는다. RAC, ASM 은 아직 없다. 아래 "되는 것과 안 되는 것"을 먼저 본다.
 
 ## 요구 사항
 
@@ -43,7 +43,7 @@ Debezium Oracle 커넥터의 OpenLogReplicator 어댑터(`database.connection.ad
 
 ### 보충 로깅
 
-DB 의 최소 보충 로깅이 켜져 있어야 한다. 한 행이 여러 조각으로 기록될 때 조각을 묶는 기준이 보충 로그에 있다.
+DB 의 최소 보충 로깅이 켜져 있어야 한다. 꺼져 있으면 서버가 기동하지 않는다. 한 행이 여러 조각으로 기록될 때 조각을 묶는 기준이 보충 로그에 있다.
 
 ```sql
 ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;
@@ -62,6 +62,9 @@ redotap 은 기동할 때 DB 에 접속해 사전을 읽고, 그 뒤의 사전 �
 ```sql
 GRANT CREATE SESSION TO <계정>;
 GRANT SELECT ON SYS.V_$DATABASE TO <계정>;
+GRANT SELECT ON SYS.V_$LOG TO <계정>;
+GRANT SELECT ON SYS.V_$LOGFILE TO <계정>;
+GRANT SELECT ON SYS.V_$ARCHIVED_LOG TO <계정>;
 GRANT SELECT, FLASHBACK ON SYS.USER$ TO <계정>;
 GRANT SELECT, FLASHBACK ON SYS.OBJ$ TO <계정>;
 GRANT SELECT, FLASHBACK ON SYS.TAB$ TO <계정>;
@@ -71,7 +74,7 @@ GRANT SELECT, FLASHBACK ON SYS.TABCOMPART$ TO <계정>;
 GRANT SELECT, FLASHBACK ON SYS.TABSUBPART$ TO <계정>;
 ```
 
-OpenLogReplicator 용으로 권한을 준 계정이면 사전 테이블 권한은 이미 있다. redotap 이 쓰는 것은 그 목록의 일부다 (`CCOL$`, `CDEF$`, `ECOL$`, `LOB$`, `DEFERRED_STG$`, `TS$`, XDB 테이블은 지금 읽지 않는다). `V$DATABASE` 는 `SELECT_CATALOG_ROLE` 로도 된다.
+OpenLogReplicator 용으로 권한을 준 계정이면 사전 테이블 권한은 이미 있다. redotap 이 쓰는 것은 그 목록의 일부다 (`CCOL$`, `CDEF$`, `ECOL$`, `LOB$`, `DEFERRED_STG$`, `TS$`, XDB 테이블은 지금 읽지 않는다). `V$` 뷰 넷은 `SELECT_CATALOG_ROLE` 로도 된다. `V$LOG`, `V$LOGFILE`, `V$ARCHIVED_LOG` 는 읽을 로그 파일의 위치를 찾는 데 쓴다.
 
 대상 테이블 자체에 대한 SELECT 권한은 redotap 에는 필요 없다 (Debezium 의 스냅샷에는 필요하다).
 
@@ -86,8 +89,7 @@ OpenLogReplicator 용으로 권한을 준 계정이면 사전 테이블 권한�
 | `db.user` | DB 계정 |
 | `db.password` | DB 비밀번호. 비우면 환경 변수 `REDOTAP_DB_PASSWORD` 에서 받는다. 환경 변수가 있으면 그쪽이 우선이다 |
 | `owners` | 내보낼 테이블의 소유자. 여럿이면 쉼표로 나눈다. 그 소유자의 테이블 전부가 대상이다 (테이블 단위 필터는 아직 없다) |
-| `redo.file` | 읽을 온라인 로그 파일. **지금 쓰이고 있는 파일 하나**를 적는다 |
-| `checkpoint.file` | 받는 쪽이 확인한 마지막 위치(`c_scn c_idx`)를 적는 파일 |
+| `checkpoint.file` | 받는 쪽이 확인한 마지막 위치와, 다시 읽기 시작할 로그 시퀀스를 적는 파일 |
 
 - 파일에 비밀번호를 적으면 권한이 600 이어야 한다. 아니면 기동하지 않는다.
 - 파일 경로가 상대 경로면 설정 파일이 있는 디렉토리 기준이다.
@@ -102,9 +104,12 @@ OpenLogReplicator 용으로 권한을 준 계정이면 사전 테이블 권한�
 ./redotap status     # 떠 있는지. 떠 있으면 종료 코드 0, 아니면 3
 ```
 
-- 기동하면 `redo.file` 을 처음부터 읽고, 끝에 닿으면 0.5초마다 새로 쓰인 부분을 이어 읽는다.
+- 받는 쪽이 처음 접속해 보낸 SCN 이 든 로그부터 읽는다. 쓰이고 있는 로그의 끝에 닿으면 0.5초마다 새로 쓰인 부분을 이어 읽고, 로그 스위치가 나면 다음 시퀀스의 로그로 넘어간다. 읽을 파일은 `V$LOG`, `V$LOGFILE`, `V$ARCHIVED_LOG` 에서 찾는다 (온라인 로그가 먼저, 재사용됐으면 아카이브 로그).
+- 받는 쪽이 접속해 있지 않으면 읽지 않는다. 다시 접속하면 체크포인트의 시작 시퀀스부터 다시 읽고, 받는 쪽이 보낸 위치 앞의 트랜잭션은 걸러 낸다.
 - 정지할 때 따로 정리할 것은 없다.
-- 체크포인트 파일은 지금은 기록만 한다. 다시 읽는 위치는 받는 쪽이 보내는 값으로 정한다. 초기화하려면 파일을 지운다.
+- 체크포인트 파일의 시작 시퀀스는 받는 쪽이 위치를 확인할 때마다 앞으로 간다. 그때 열려 있던 트랜잭션 중 가장 먼저 시작한 것이 든 로그까지만 간다. 그 시퀀스 이후의 로그 파일(온라인이든 아카이브든)이 남아 있어야 다시 시작할 수 있다.
+- 시작 시퀀스보다 앞선 위치를 받는 쪽이 요청하면 보내지 않고 로그에 `streaming stopped: ... is before sequence ...` 를 남긴다.
+- 처음부터 다시 받으려면 서버를 내리고 체크포인트 파일을 지운다. 그 뒤 첫 접속이 보낸 SCN 에서 새로 시작한다.
 
 ### Debezium 연결
 
@@ -174,6 +179,7 @@ redo 에 기록되지 않은 컬럼은 `before`, `after` 에 넣지 않는다. N
 
 실제 redo 로 확인한 것:
 
+- 붙어 있는 동안 로그 스위치를 넘어 이어 받기, 확인한 위치에서 이어받기, 여러 로그를 처음부터 따라잡기
 - INSERT, UPDATE, DELETE, 다건 INSERT, 부분 롤백(SAVEPOINT), 전체 롤백
 - 한 블록에 안 들어가는 행, 행 이주, 파티션 테이블, 사용 안 함으로 표시한 컬럼이 있는 테이블
 - 위 표의 타입, DB 문자셋 KO16MSWIN949, 국가 문자셋 AL16UTF16
@@ -183,10 +189,10 @@ redo 에 기록되지 않은 컬럼은 `before`, `after` 에 넣지 않는다. N
 
 | 항목 | 지금의 동작 |
 |---|---|
-| 로그 스위치 | 따라가지 않는다. 지정한 파일만 읽는다 |
-| 아카이브 로그, 여러 파일 이어 읽기 | 없다 |
-| 재기동 복구 | 재접속할 때마다 파일을 처음부터 다시 읽고 받는 쪽의 위치로 거른다 |
-| 읽기 시작 전에 열린 트랜잭션 | 파일 안에 든 부분만 나온다 |
+| 아카이브 로그 | 온라인 로그가 재사용됐으면 아카이브 로그에서 읽게 되어 있다. 실제로 아카이브 로그만으로 따라잡는 것은 확인하지 못했다 |
+| 재기동·재접속 | 체크포인트의 시작 시퀀스부터 로그를 다시 읽는다. 그 로그가 오래됐으면 따라잡는 데 그만큼 걸린다 |
+| 오래된 위치에서 시작 | 사전을 그 로그의 첫 SCN 시점으로 읽는다 (플래시백 질의). undo 가 남아 있지 않으면 ORA-01555 로 시작하지 못한다 |
+| 맨 처음 시작할 때 이미 열려 있던 트랜잭션 | 시작한 로그 안에 든 부분만 나온다 |
 | RAC, ASM | 없다 |
 | LOB(CLOB, BLOB), LONG, 사용자 정의 타입, XMLTYPE | 그 컬럼의 값을 빼고 내보낸다 |
 | 압축 테이블, direct-path 로 들어간 데이터(CTAS, `INSERT /*+ APPEND */`) | 내보내지 않는다 |
@@ -196,7 +202,7 @@ redo 에 기록되지 않은 컬럼은 `before`, `after` 에 넣지 않는다. N
 | DDL 전에 시작해 DDL 뒤에 커밋한 트랜잭션 | DDL 뒤의 구조로 풀린다 |
 | 1582년 이전 날짜 중 지금 달력에 없는 날짜 | 그 값을 빼고 내보낸다 |
 | 테이블 단위 필터, 관리용 API, 인증 | 없다 |
-| 최소 보충 로깅이 꺼진 DB | 확인하지 않았다. 여러 조각으로 기록된 행을 묶지 못한다 |
+| 최소 보충 로깅이 꺼진 DB | 서버가 기동하지 않는다 |
 | Oracle 19c 외의 버전, 빅 엔디안 플랫폼 | 확인하지 않았다 |
 
 성능은 재지 않았다.

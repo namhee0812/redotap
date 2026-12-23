@@ -1,0 +1,220 @@
+package io.redotap.stream;
+
+import io.redotap.common.RedoFormatException;
+import io.redotap.common.Scn;
+import io.redotap.dict.DictionaryLoader;
+import io.redotap.dict.SysDictionary;
+import io.redotap.output.EventJson;
+import io.redotap.output.MessageBuilder;
+import io.redotap.output.MessageBuilder.Message;
+import io.redotap.output.RowPipeline;
+import io.redotap.output.ValueDecoder;
+import io.redotap.parser.Lwn;
+import io.redotap.parser.LwnReader;
+import io.redotap.parser.RedoRecord;
+import io.redotap.reader.BlockCursor;
+import io.redotap.reader.BlockStatus;
+import io.redotap.reader.RedoFile;
+import io.redotap.reader.RedoFileHeader;
+import io.redotap.txn.Transaction;
+import io.redotap.txn.TransactionAssembler;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.TreeMap;
+
+/**
+ * redo 로그를 시퀀스 순서로 이어 읽어 메시지를 만든다. 쓰이고 있는 로그의 끝에 닿으면 새로 쓰이기를 기다리고,
+ * 로그가 닫히면 다음 시퀀스로 넘어간다.
+ * 부를 때마다 체크포인트의 시작 시퀀스부터 다시 읽는다. 같은 로그를 같은 사전으로 읽으므로 같은 위치가 나온다.
+ */
+public final class RedoLogSource implements MessageSource {
+
+    private static final long POLL_MILLIS = 500;
+
+    private final LogFinder finder;
+    private final Checkpoint checkpoint;
+    private final String url;
+    private final String user;
+    private final String password;
+    private final List<String> owners;
+    private final PrintStream log;
+
+    public RedoLogSource(LogFinder finder, Checkpoint checkpoint, String url, String user, String password,
+            List<String> owners, PrintStream log) {
+        this.finder = finder;
+        this.checkpoint = checkpoint;
+        this.url = url;
+        this.user = user;
+        this.password = password;
+        this.owners = owners;
+        this.log = log;
+    }
+
+    /** redo 의 시각 원값을 epoch 나노초로 바꾼다. 원값은 DB 서버의 지역 시각이라 실행 환경의 시간대로 읽는다. */
+    public static long timeNanos(long raw) {
+        long t = raw;
+        int second = (int) (t % 60);
+        t /= 60;
+        int minute = (int) (t % 60);
+        t /= 60;
+        int hour = (int) (t % 24);
+        t /= 24;
+        int day = (int) (t % 31) + 1;
+        t /= 31;
+        int month = (int) (t % 12) + 1;
+        t /= 12;
+        int year = (int) t + 1988;
+        return LocalDateTime.of(year, month, day, hour, minute, second).atZone(ZoneId.systemDefault()).toEpochSecond()
+                * 1_000_000_000L;
+    }
+
+    /** 읽는 동안의 상태. 첫 파일을 열 때 만든다. */
+    private final class Reading {
+        final RowPipeline rows;
+        final MessageBuilder builder;
+        final TransactionAssembler assembler;
+        final List<Transaction> committed = new ArrayList<>();
+        /** 읽은 로그의 첫 SCN → 시퀀스. 트랜잭션이 시작한 로그를 찾는 데 쓴다. */
+        final TreeMap<Long, Long> firstScns = new TreeMap<>();
+
+        Reading(RedoFileHeader header) throws SQLException, RedoFormatException {
+            SysDictionary dict;
+            DictionaryLoader.DbCharsets charsets;
+            try (Connection conn = DriverManager.getConnection(url, user, password)) {
+                dict = DictionaryLoader.load(conn, header.firstScn(), owners);
+                DictionaryLoader.loadSystemTables(conn, dict);
+                charsets = DictionaryLoader.charsets(conn);
+            }
+            ValueDecoder decoder = new ValueDecoder(charsets.database(), charsets.national());
+            rows = new RowPipeline(dict, decoder.databaseCharset(), owners);
+            builder = new MessageBuilder(new EventJson(header.dbName(), decoder));
+            assembler = new TransactionAssembler(header.majorVersion(), tx -> {
+                if (!tx.rolledBack()) {
+                    committed.add(tx);
+                }
+            });
+        }
+
+        /** 열려 있는 트랜잭션 중 가장 먼저 시작한 것이 든 로그의 시퀀스. 없으면 지금 읽는 로그다. */
+        long restartSequence(long current) {
+            long oldest = assembler.oldestOpenBeginScn();
+            if (oldest == Scn.NONE) {
+                return current;
+            }
+            var entry = firstScns.floorEntry(oldest);
+            return entry == null ? firstScns.firstEntry().getValue() : entry.getValue();
+        }
+    }
+
+    @Override
+    public void run(Resume from, Sink sink) throws IOException, RedoFormatException, SQLException, InterruptedException {
+        long sequence = checkpoint.startSequence();
+        if (sequence == Checkpoint.NO_SEQUENCE) {
+            sequence = finder.sequenceOf(from.scn());
+            checkpoint.startSequence(sequence);
+        }
+        log.println("reading from sequence " + sequence);
+        Reading reading = null;
+        long block = RedoFile.FIRST_DATA_BLOCK;
+        Path path = null;
+        while (true) {
+            boolean progress = false;
+            boolean closed = false;
+            boolean partial = false;
+            if (path == null) {
+                path = locate(sequence);
+            }
+            if (path != null) {
+                try (RedoFile file = RedoFile.open(path)) {
+                    RedoFileHeader header = file.header();
+                    // 온라인 로그가 다음 시퀀스로 재사용됐으면 아카이브된 것을 다시 찾는다. 읽던 블록부터 이어 읽는다.
+                    if (header.sequence() != sequence) {
+                        path = null;
+                    } else {
+                        if (reading == null) {
+                            if (from.scn() < header.firstScn()) {
+                                throw new RedoFormatException("requested SCN " + from.scn() + " is before sequence "
+                                        + sequence + " which starts at SCN " + header.firstScn());
+                            }
+                            reading = new Reading(header);
+                        }
+                        reading.firstScns.put(header.firstScn(), sequence);
+                        BlockCursor cursor = file.cursor(block);
+                        LwnReader reader = new LwnReader(cursor);
+                        for (Lwn lwn = reader.next(); lwn != null; lwn = reader.next()) {
+                            progress = true;
+                            process(reading, lwn, sequence, from, sink);
+                        }
+                        // 완성된 묶음까지만 처리했다. 다음에는 그 뒤부터 다시 읽는다.
+                        block = reader.nextLwnBlock();
+                        partial = reader.partial();
+                        if (cursor.stopStatus() == BlockStatus.OVERWRITTEN) {
+                            path = null;
+                        } else {
+                            closed = header.nextScn() != Scn.NONE;
+                        }
+                    }
+                } catch (NoSuchFileException e) {
+                    path = null;
+                }
+            }
+            if (closed && !progress) {
+                // 닫힌 로그를 한 번 더 읽어도 새 것이 없었다. 다 읽은 것이다.
+                if (partial) {
+                    throw new RedoFormatException("sequence " + sequence + " ends in the middle of an lwn at block " + block);
+                }
+                sequence++;
+                block = RedoFile.FIRST_DATA_BLOCK;
+                path = null;
+                log.println("moving to sequence " + sequence);
+            } else if (!progress) {
+                Thread.sleep(POLL_MILLIS);
+            }
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
+            }
+        }
+    }
+
+    /** 헤더의 시퀀스가 맞는 첫 후보. 없으면 NULL. */
+    private Path locate(long sequence) throws SQLException {
+        for (Path candidate : finder.find(sequence)) {
+            try (RedoFile file = RedoFile.open(candidate)) {
+                if (file.header().sequence() == sequence) {
+                    return candidate;
+                }
+            } catch (IOException | RedoFormatException e) {
+                // 다음 후보를 본다. 지워진 아카이브나 재사용 중인 온라인 로그가 그렇다.
+            }
+        }
+        return null;
+    }
+
+    private void process(Reading reading, Lwn lwn, long sequence, Resume from, Sink sink)
+            throws RedoFormatException, IOException {
+        long time = timeNanos(lwn.timestamp());
+        for (RedoRecord record : lwn.records()) {
+            reading.assembler.add(record);
+            for (Transaction tx : reading.committed) {
+                List<Message> messages = reading.builder.build(tx, reading.rows.process(tx), time);
+                if (messages.isEmpty() || from.skips(messages)) {
+                    continue;
+                }
+                for (Message message : messages) {
+                    sink.send(message);
+                }
+                sink.transactionSent(tx.commitScn(), reading.restartSequence(sequence));
+            }
+            reading.committed.clear();
+        }
+    }
+}

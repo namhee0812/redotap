@@ -1,6 +1,7 @@
 package io.redotap.txn;
 
 import io.redotap.common.RedoFormatException;
+import io.redotap.common.Scn;
 import io.redotap.common.Xid;
 import io.redotap.parser.ChangeVector;
 import io.redotap.parser.OpCodes;
@@ -33,6 +34,17 @@ public final class TransactionAssembler {
     public TransactionAssembler(int majorVersion, Consumer<Transaction> onEnd) {
         this.majorVersion = majorVersion;
         this.onEnd = onEnd;
+    }
+
+    /** 열려 있는 트랜잭션 중 가장 이른 시작 SCN. 열린 것이 없으면 {@link Scn#NONE}. */
+    public long oldestOpenBeginScn() {
+        long oldest = Scn.NONE;
+        for (Transaction tx : open.values()) {
+            if (oldest == Scn.NONE || tx.beginScn() < oldest) {
+                oldest = tx.beginScn();
+            }
+        }
+        return oldest;
     }
 
     public AssemblerStats stats() {
