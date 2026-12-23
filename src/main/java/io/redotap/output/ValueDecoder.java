@@ -2,23 +2,30 @@ package io.redotap.output;
 
 import io.redotap.common.RedoFormatException;
 import io.redotap.dict.SysCol;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Map;
 
 /** 행에 저장된 바이트를 타입에 맞는 글로 푼다. NULL(길이 0)은 호출하는 쪽에서 가린다. */
 public final class ValueDecoder {
 
-    /** 지역 번호로 저장된 시간대를 UTC 로 낸 횟수. */
+    /** 이름을 모르는 지역 번호의 시간대를 UTC 로 낸 횟수. */
     public long regionZonesAsUtc;
+
+    private static final Map<Integer, String> REGIONS = loadRegions();
 
     public static final int TYPE_VARCHAR2 = 1;
     public static final int TYPE_NUMBER = 2;
@@ -238,16 +245,39 @@ public final class ValueDecoder {
         return BigInteger.valueOf(seconds).multiply(BigInteger.valueOf(1_000_000_000L)).add(BigInteger.valueOf(nanos));
     }
 
-    /** 오프셋은 "+09:00" 모양이다. 지역 번호로 저장된 시간대는 이름을 알 수 없어 UTC 로 내고 센다. */
+    /** 오프셋은 "+09:00" 모양, 지역은 "Asia/Seoul" 같은 이름이다. 표에 없는 지역 번호는 UTC 로 내고 센다. */
     private String zone(byte[] v) {
         int h = v[11] & 0xFF;
         int m = v[12] & 0xFF;
         if ((h & 0x80) != 0) {
+            String name = REGIONS.get((h & 0x7F) << 6 | m >> 2);
+            if (name != null) {
+                return name;
+            }
             regionZonesAsUtc++;
             return "+00:00";
         }
         boolean negative = h - 20 < 0 || m - 60 < 0;
         return String.format("%s%02d:%02d", negative ? "-" : "+", Math.abs(h - 20), Math.abs(m - 60));
+    }
+
+    /** 지역 번호와 이름의 표를 읽는다. 한 줄에 번호와 이름이 빈칸으로 나뉘어 있다. */
+    private static Map<Integer, String> loadRegions() {
+        Map<Integer, String> regions = new HashMap<>();
+        try (InputStream in = ValueDecoder.class.getResourceAsStream("tzregions.txt")) {
+            if (in == null) {
+                throw new IllegalStateException("tzregions.txt is missing");
+            }
+            for (String line : new String(in.readAllBytes(), StandardCharsets.US_ASCII).split("\n")) {
+                int blank = line.indexOf(' ');
+                if (blank > 0) {
+                    regions.put(Integer.parseInt(line.substring(0, blank)), line.substring(blank + 1).trim());
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return regions;
     }
 
     /** JSON 문자열로 감싼다. */

@@ -98,10 +98,16 @@ class ValueDecoderJsonTest {
                 decoder.json(column, hex.parseHex("787e0c17021f2e075bcd150f1e")));
         assertEquals(0, decoder.regionZonesAsUtc);
 
+        assertEquals("\"1797989445000000000,Asia/Seoul\"",
+                decoder.json(column, hex.parseHex("787e0c17021f2e000000008444")));
+        assertEquals("\"1797989445000000000,UTC\"",
+                decoder.json(column, hex.parseHex("787e0c17021f2e00000000d004")));
+        assertEquals(0, decoder.regionZonesAsUtc);
+
         assertEquals("\"1797989445000000000,+00:00\"",
-                decoder.json(column, hex.parseHex("787e0c17021f2e000000008704")));
+                decoder.json(column, hex.parseHex("787e0c17021f2e00000000fffc")));
         assertEquals(1, decoder.regionZonesAsUtc);
-        decoder.json(column, hex.parseHex("787e0c17021f2e000000008704"));
+        decoder.json(column, hex.parseHex("787e0c17021f2e00000000fffc"));
         assertEquals(2, decoder.regionZonesAsUtc);
     }
 
