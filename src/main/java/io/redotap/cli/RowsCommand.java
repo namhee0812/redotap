@@ -101,6 +101,7 @@ public final class RowsCommand {
             s.println("dict_rows_inserted\t" + tracker.rowsInserted);
             s.println("dict_rows_updated\t" + tracker.rowsUpdated);
             s.println("dict_rows_deleted\t" + tracker.rowsDeleted);
+            s.println("dict_rows_unchanged\t" + tracker.rowsUnchanged);
             s.println("dict_rows_not_held\t" + tracker.rowsNotHeld);
             s.println("dict_rows_failed\t" + tracker.rowsFailed);
             s.println("dict_rebuilds\t" + dictionaryRebuilds);

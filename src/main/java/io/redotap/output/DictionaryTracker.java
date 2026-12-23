@@ -34,6 +34,8 @@ public final class DictionaryTracker {
     public long rowsInserted;
     public long rowsUpdated;
     public long rowsDeleted;
+    /** 가진 행의 UPDATE 인데 보관하는 값이 그대로인 경우. */
+    public long rowsUnchanged;
     /** 가지고 있지 않은 행의 UPDATE 나 DELETE. 읽지 않은 소유자의 객체면 정상이다. */
     public long rowsNotHeld;
     /** 사전에 반영하지 못한 행 변경. 0 이어야 한다. */
@@ -175,6 +177,10 @@ public final class DictionaryTracker {
         }
         if (old == null) {
             rowsInserted++;
+        } else if (old.equals(dict.get(kind, rowId))) {
+            // 보관하지 않는 컬럼만 바뀐 UPDATE 다. 통계 수집과 접속 시각 기록이 그렇다.
+            rowsUnchanged++;
+            return false;
         } else {
             rowsUpdated++;
         }
