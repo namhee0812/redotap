@@ -1,0 +1,135 @@
+package io.redotap.cli;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class ServeConfigTest {
+
+    @TempDir
+    Path dir;
+
+    private static final String BASE = "port=50917\ndb.url=jdbc:oracle:thin:@//h:1521/s\ndb.user=cdc\n"
+            + "owners=APP\ncheckpoint.file=work/redotap.chk\n";
+
+    private Path write(String text, String permissions) throws IOException {
+        Path file = dir.resolve("redotap.conf");
+        Files.writeString(file, text);
+        Files.setPosixFilePermissions(file, PosixFilePermissions.fromString(permissions));
+        return file;
+    }
+
+    private static ServeConfig load(Path file, Map<String, String> env)
+            throws IOException, ServeConfig.InvalidConfigException {
+        return ServeConfig.load(file, env::get);
+    }
+
+    private String failure(String text, String permissions, Map<String, String> env) throws IOException {
+        Path file = write(text, permissions);
+        return assertThrows(ServeConfig.InvalidConfigException.class, () -> load(file, env)).getMessage();
+    }
+
+    @Test
+    void readsEveryKey() throws Exception {
+        ServeConfig config = load(write(BASE + "db.password=pw\n", "rw-------"), Map.of());
+        assertEquals(50917, config.port());
+        assertEquals("jdbc:oracle:thin:@//h:1521/s", config.dbUrl());
+        assertEquals("cdc", config.dbUser());
+        assertEquals("pw", config.dbPassword());
+        assertEquals(List.of("APP"), config.owners());
+    }
+
+    @Test
+    void relativePathIsResolvedAgainstTheConfigDirectory() throws Exception {
+        ServeConfig config = load(write(BASE, "rw-r--r--"), Map.of(ServeConfig.PASSWORD_ENV, "pw"));
+        assertEquals(dir.toAbsolutePath().resolve("work/redotap.chk"), config.checkpointFile());
+    }
+
+    @Test
+    void absolutePathIsKept() throws Exception {
+        String text = BASE.replace("work/redotap.chk", "/var/tmp/x.chk");
+        assertEquals(Path.of("/var/tmp/x.chk"),
+                load(write(text, "rw-r--r--"), Map.of(ServeConfig.PASSWORD_ENV, "pw")).checkpointFile());
+    }
+
+    @Test
+    void ownersAreSplitTrimmedAndDeduplicated() throws Exception {
+        String text = BASE.replace("owners=APP", "owners= APP , HR,APP,,");
+        assertEquals(List.of("APP", "HR"),
+                load(write(text, "rw-r--r--"), Map.of(ServeConfig.PASSWORD_ENV, "pw")).owners());
+    }
+
+    @Test
+    void environmentPasswordWinsOverTheFile() throws Exception {
+        ServeConfig config = load(write(BASE + "db.password=file\n", "rw-------"),
+                Map.of(ServeConfig.PASSWORD_ENV, "env"));
+        assertEquals("env", config.dbPassword());
+    }
+
+    @Test
+    void environmentPasswordNeedsNoPrivateFile() throws Exception {
+        assertEquals("env", load(write(BASE + "db.password=file\n", "rw-r--r--"),
+                Map.of(ServeConfig.PASSWORD_ENV, "env")).dbPassword());
+    }
+
+    @Test
+    void filePasswordNeedsAPrivateFile() throws IOException {
+        assertTrue(failure(BASE + "db.password=pw\n", "rw-r-----", Map.of()).contains("chmod 600"));
+        assertTrue(failure(BASE + "db.password=pw\n", "rw----r--", Map.of()).contains("chmod 600"));
+        assertTrue(failure(BASE + "db.password=pw\n", "rwx------", Map.of()).contains("chmod 600"));
+    }
+
+    @Test
+    void noPasswordAnywhereFails() throws IOException {
+        assertTrue(failure(BASE, "rw-------", Map.of()).contains("no database password"));
+        assertTrue(failure(BASE + "db.password=\n", "rw-------", Map.of(ServeConfig.PASSWORD_ENV, ""))
+                .contains("no database password"));
+    }
+
+    @Test
+    void unknownKeyFails() throws IOException {
+        assertTrue(failure(BASE + "prot=1\n", "rw-------", Map.of(ServeConfig.PASSWORD_ENV, "pw"))
+                .contains("unknown key"));
+        assertTrue(failure(BASE + "redo.file=/x\n", "rw-------", Map.of(ServeConfig.PASSWORD_ENV, "pw"))
+                .contains("redo.file"));
+    }
+
+    @Test
+    void missingOrEmptyRequiredKeyFails() throws IOException {
+        Map<String, String> env = Map.of(ServeConfig.PASSWORD_ENV, "pw");
+        for (String key : List.of("port", "db.url", "db.user", "owners", "checkpoint.file")) {
+            String without = BASE.lines().filter(l -> !l.startsWith(key + "=")).reduce("", (a, b) -> a + b + "\n");
+            assertTrue(failure(without, "rw-------", env).contains("missing " + key), key);
+            assertTrue(failure(without + key + "=  \n", "rw-------", env).contains("missing " + key), key);
+        }
+    }
+
+    @Test
+    void portMustBeANumberInRange() throws IOException {
+        Map<String, String> env = Map.of(ServeConfig.PASSWORD_ENV, "pw");
+        assertTrue(failure(BASE.replace("50917", "abc"), "rw-------", env).contains("not a number"));
+        assertTrue(failure(BASE.replace("50917", "0"), "rw-------", env).contains("out of range"));
+        assertTrue(failure(BASE.replace("50917", "65536"), "rw-------", env).contains("out of range"));
+    }
+
+    @Test
+    void ownersOfOnlySeparatorsFails() throws IOException {
+        assertTrue(failure(BASE.replace("owners=APP", "owners=,,"), "rw-------",
+                Map.of(ServeConfig.PASSWORD_ENV, "pw")).contains("owners"));
+    }
+
+    @Test
+    void missingFileIsAnIoError() {
+        assertThrows(NoSuchFileException.class, () -> load(dir.resolve("none.conf"), Map.of()));
+    }
+}

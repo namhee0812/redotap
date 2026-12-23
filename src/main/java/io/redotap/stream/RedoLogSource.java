@@ -2,6 +2,7 @@ package io.redotap.stream;
 
 import io.redotap.common.RedoFormatException;
 import io.redotap.common.Scn;
+import io.redotap.dict.DictionaryCodec;
 import io.redotap.dict.DictionaryLoader;
 import io.redotap.dict.SysDictionary;
 import io.redotap.output.EventJson;
@@ -79,6 +80,7 @@ public final class RedoLogSource implements MessageSource {
 
     /** 읽는 동안의 상태. 첫 파일을 열 때 만든다. */
     private final class Reading {
+        final SysDictionary dict;
         final RowPipeline rows;
         final MessageBuilder builder;
         final TransactionAssembler assembler;
@@ -86,14 +88,24 @@ public final class RedoLogSource implements MessageSource {
         /** 읽은 로그의 첫 SCN → 시퀀스. 트랜잭션이 시작한 로그를 찾는 데 쓴다. */
         final TreeMap<Long, Long> firstScns = new TreeMap<>();
 
-        Reading(RedoFileHeader header) throws SQLException, RedoFormatException {
-            SysDictionary dict;
+        /** 마지막으로 알린 다시 시작할 자리의 시퀀스. */
+        long pointSequence;
+        /** 메시지를 보낸 마지막 트랜잭션의 커밋 SCN. 그 뒤로 자리를 알렸으면 {@link Scn#NONE}. */
+        long sentScn = Scn.NONE;
+
+        /** saved 가 NULL 이면 사전을 DB 에서 로그의 첫 SCN 시점으로 읽는다. */
+        Reading(RedoFileHeader header, byte[] saved) throws SQLException, RedoFormatException, IOException {
             DictionaryLoader.DbCharsets charsets;
             try (Connection conn = DriverManager.getConnection(url, user, password)) {
-                dict = DictionaryLoader.load(conn, header.firstScn(), owners);
-                DictionaryLoader.loadSystemTables(conn, dict);
+                if (saved != null) {
+                    dict = DictionaryCodec.decode(saved);
+                } else {
+                    dict = DictionaryLoader.load(conn, header.firstScn(), owners);
+                    DictionaryLoader.loadSystemTables(conn, dict);
+                }
                 charsets = DictionaryLoader.charsets(conn);
             }
+            pointSequence = header.sequence();
             ValueDecoder decoder = new ValueDecoder(charsets.database(), charsets.national());
             rows = new RowPipeline(dict, decoder.databaseCharset(), owners);
             builder = new MessageBuilder(new EventJson(header.dbName(), decoder));
@@ -104,25 +116,38 @@ public final class RedoLogSource implements MessageSource {
             });
         }
 
-        /** 열려 있는 트랜잭션 중 가장 먼저 시작한 것이 든 로그의 시퀀스. 없으면 지금 읽는 로그다. */
-        long restartSequence(long current) {
+        /**
+         * next 를 처리하기 직전에 부른다. next 와 열려 있는 트랜잭션 중 가장 먼저 시작한 것이 든 로그가
+         * 앞서 알린 것보다 뒤면 지금의 사전과 함께 알린다. 지금의 사전에는 sentScn 까지의 커밋이 전부 들어 있다.
+         */
+        void offerPoint(Transaction next, Sink sink) {
+            if (sentScn == Scn.NONE || next.commitScn() <= sentScn) {
+                return;
+            }
             long oldest = assembler.oldestOpenBeginScn();
-            if (oldest == Scn.NONE) {
-                return current;
+            if (oldest == Scn.NONE || next.beginScn() < oldest) {
+                oldest = next.beginScn();
             }
             var entry = firstScns.floorEntry(oldest);
-            return entry == null ? firstScns.firstEntry().getValue() : entry.getValue();
+            long from = entry == null ? firstScns.firstEntry().getValue() : entry.getValue();
+            if (from > pointSequence) {
+                sink.restartPoint(new Checkpoint.Restart(from, sentScn, DictionaryCodec.encode(dict, sentScn)));
+                pointSequence = from;
+            }
+            sentScn = Scn.NONE;
         }
     }
 
     @Override
     public void run(Resume from, Sink sink) throws IOException, RedoFormatException, SQLException, InterruptedException {
-        long sequence = checkpoint.startSequence();
-        if (sequence == Checkpoint.NO_SEQUENCE) {
-            sequence = finder.sequenceOf(from.scn());
-            checkpoint.startSequence(sequence);
+        Checkpoint.Restart saved = checkpoint.restart();
+        long sequence = saved != null ? saved.sequence() : finder.sequenceOf(from.scn());
+        if (saved != null && from.scn() < saved.scn()) {
+            throw new RedoFormatException("requested SCN " + from.scn() + " is before the restart point at sequence "
+                    + sequence + ", SCN " + saved.scn());
         }
-        log.println("reading from sequence " + sequence);
+        log.println("reading from sequence " + sequence + (saved != null && saved.dictionary() != null
+                ? " with the dictionary saved at SCN " + saved.scn() : ""));
         Reading reading = null;
         long block = RedoFile.FIRST_DATA_BLOCK;
         Path path = null;
@@ -145,14 +170,19 @@ public final class RedoLogSource implements MessageSource {
                                 throw new RedoFormatException("requested SCN " + from.scn() + " is before sequence "
                                         + sequence + " which starts at SCN " + header.firstScn());
                             }
-                            reading = new Reading(header);
+                            reading = new Reading(header, saved == null ? null : saved.dictionary());
+                            if (saved == null) {
+                                // 이 뒤로는 DB 에서 지난 시점의 사전을 다시 읽지 않아도 된다.
+                                checkpoint.restart(new Checkpoint.Restart(sequence, header.firstScn(),
+                                        DictionaryCodec.encode(reading.dict, header.firstScn())));
+                            }
                         }
                         reading.firstScns.put(header.firstScn(), sequence);
                         BlockCursor cursor = file.cursor(block);
                         LwnReader reader = new LwnReader(cursor);
                         for (Lwn lwn = reader.next(); lwn != null; lwn = reader.next()) {
                             progress = true;
-                            process(reading, lwn, sequence, from, sink);
+                            process(reading, lwn, from, sink);
                         }
                         // 완성된 묶음까지만 처리했다. 다음에는 그 뒤부터 다시 읽는다.
                         block = reader.nextLwnBlock();
@@ -199,12 +229,13 @@ public final class RedoLogSource implements MessageSource {
         return null;
     }
 
-    private void process(Reading reading, Lwn lwn, long sequence, Resume from, Sink sink)
+    private void process(Reading reading, Lwn lwn, Resume from, Sink sink)
             throws RedoFormatException, IOException {
         long time = timeNanos(lwn.timestamp());
         for (RedoRecord record : lwn.records()) {
             reading.assembler.add(record);
             for (Transaction tx : reading.committed) {
+                reading.offerPoint(tx, sink);
                 List<Message> messages = reading.builder.build(tx, reading.rows.process(tx), time);
                 if (messages.isEmpty() || from.skips(messages)) {
                     continue;
@@ -212,7 +243,7 @@ public final class RedoLogSource implements MessageSource {
                 for (Message message : messages) {
                     sink.send(message);
                 }
-                sink.transactionSent(tx.commitScn(), reading.restartSequence(sequence));
+                reading.sentScn = tx.commitScn();
             }
             reading.committed.clear();
         }

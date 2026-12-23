@@ -13,13 +13,10 @@ public interface MessageSource {
         void send(Message message) throws IOException;
 
         /**
-         * 트랜잭션 하나의 메시지를 다 넘겼다.
-         *
-         * @param commitScn 그 트랜잭션의 커밋 SCN
-         * @param restartSequence 그 커밋 때 열려 있던 트랜잭션 중 가장 먼저 시작한 것이 든 로그의 시퀀스.
-         *        커밋 SCN 이 이보다 큰 위치에서 이어받을 때는 이 로그부터 읽으면 된다
+         * 받는 쪽이 point 의 SCN 보다 뒤의 커밋 SCN 을 확인하면, 그 뒤로는 point 에서 다시 읽기 시작해도 된다.
+         * 시퀀스가 앞으로 갈 때만 불린다.
          */
-        void transactionSent(long commitScn, long restartSequence);
+        void restartPoint(Checkpoint.Restart point);
     }
 
     /**

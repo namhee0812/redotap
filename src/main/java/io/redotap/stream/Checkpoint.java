@@ -5,6 +5,7 @@ import java.io.Reader;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -12,45 +13,59 @@ import java.nio.file.StandardOpenOption;
 import java.util.Properties;
 
 /**
- * 다시 시작할 때 필요한 상태를 파일 하나에 둔다. 쓸 때는 임시 파일에 쓰고 디스크에 내린 뒤 이름을 바꾼다.
- * 쓰는 도중에 죽어도 이전 내용이나 새 내용 중 하나가 온전히 남는다.
+ * 다시 시작할 때 필요한 상태. 위치는 파일 하나에, 사전은 그 옆의 파일에 둔다.
+ * 쓸 때는 임시 파일에 쓰고 디스크에 내린 뒤 이름을 바꾼다. 쓰는 도중에 죽어도 이전 상태나 새 상태 중 하나가 온전히 남는다.
  */
 public final class Checkpoint {
 
-    /** 읽기를 시작할 시퀀스가 정해지지 않았다는 표시. */
-    public static final long NO_SEQUENCE = -1;
-
+    private static final long NONE = -1;
     private static final String KEY_START = "start.sequence";
+    private static final String KEY_DICT = "dictionary.scn";
     private static final String KEY_SCN = "confirmed.scn";
     private static final String KEY_IDX = "confirmed.idx";
 
+    /**
+     * 다시 읽기 시작할 자리.
+     *
+     * @param sequence 이 시퀀스의 로그부터 읽는다
+     * @param scn 사전이 나타내는 시점. 커밋 SCN 이 이 값 이하인 트랜잭션의 사전 변경은 이미 들어 있다
+     * @param dictionary 저장된 사전. 없으면 NULL
+     */
+    public record Restart(long sequence, long scn, byte[] dictionary) {
+    }
+
     private final Path path;
-    private long startSequence = NO_SEQUENCE;
+    private long startSequence = NONE;
+    private long dictionaryScn = NONE;
     private Resume confirmed;
 
     /** 파일이 있으면 읽는다. */
     public Checkpoint(Path path) throws IOException {
-        this.path = path;
-        if (!Files.exists(path)) {
+        this.path = path.toAbsolutePath();
+        if (!Files.exists(this.path)) {
             return;
         }
         Properties p = new Properties();
-        try (Reader in = Files.newBufferedReader(path, StandardCharsets.US_ASCII)) {
+        try (Reader in = Files.newBufferedReader(this.path, StandardCharsets.US_ASCII)) {
             p.load(in);
         }
         try {
-            startSequence = Long.parseLong(p.getProperty(KEY_START, Long.toString(NO_SEQUENCE)));
+            startSequence = Long.parseLong(p.getProperty(KEY_START, Long.toString(NONE)));
+            dictionaryScn = Long.parseLong(p.getProperty(KEY_DICT, Long.toString(NONE)));
             if (p.getProperty(KEY_SCN) != null) {
                 confirmed = new Resume(Long.parseLong(p.getProperty(KEY_SCN)), Long.parseLong(p.getProperty(KEY_IDX)));
             }
         } catch (NumberFormatException e) {
-            throw new IOException("checkpoint file has a value that is not a number: " + path);
+            throw new IOException("checkpoint file has a value that is not a number: " + this.path);
         }
     }
 
-    /** 이 시퀀스의 로그부터 읽으면 확인받은 위치 뒤의 트랜잭션이 전부 온전히 나온다. */
-    public synchronized long startSequence() {
-        return startSequence;
+    /** 다시 읽기 시작할 자리. 아직 정해지지 않았으면 NULL. */
+    public synchronized Restart restart() throws IOException {
+        if (startSequence == NONE) {
+            return null;
+        }
+        return new Restart(startSequence, dictionaryScn, dictionaryScn == NONE ? null : Files.readAllBytes(dictionaryFile(dictionaryScn)));
     }
 
     /** 받는 쪽이 확인한 마지막 위치. 없으면 NULL. */
@@ -58,38 +73,73 @@ public final class Checkpoint {
         return confirmed;
     }
 
-    public synchronized void startSequence(long sequence) throws IOException {
-        startSequence = sequence;
-        save();
+    /** 다시 읽기 시작할 자리를 옮긴다. 시퀀스가 지금보다 뒤일 때만 옮긴다. */
+    public synchronized void restart(Restart to) throws IOException {
+        if (advance(to)) {
+            save();
+            dropOtherDictionaries();
+        }
     }
 
-    /** 확인받은 위치와, 그에 따라 앞으로 간 시작 시퀀스를 같이 적는다. 시작 시퀀스는 뒤로 가지 않는다. */
-    public synchronized void confirm(Resume position, long newStartSequence) throws IOException {
+    /** 확인받은 위치를 적는다. to 가 있고 시퀀스가 지금보다 뒤면 다시 읽기 시작할 자리도 같이 옮긴다. */
+    public synchronized void confirm(Resume position, Restart to) throws IOException {
+        boolean moved = to != null && advance(to);
         confirmed = position;
-        startSequence = Math.max(startSequence, newStartSequence);
         save();
+        if (moved) {
+            dropOtherDictionaries();
+        }
+    }
+
+    /** 사전 파일을 먼저 쓴다. 위치 파일이 가리키는 사전은 항상 있다. */
+    private boolean advance(Restart to) throws IOException {
+        if (to.sequence() <= startSequence) {
+            return false;
+        }
+        Files.createDirectories(path.getParent());
+        write(dictionaryFile(to.scn()), to.dictionary());
+        startSequence = to.sequence();
+        dictionaryScn = to.scn();
+        return true;
+    }
+
+    private Path dictionaryFile(long scn) {
+        return path.resolveSibling(path.getFileName() + ".dict-" + scn);
+    }
+
+    private void dropOtherDictionaries() throws IOException {
+        Path keep = dictionaryFile(dictionaryScn);
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(path.getParent(), path.getFileName() + ".dict-*")) {
+            for (Path file : files) {
+                if (!file.equals(keep)) {
+                    Files.deleteIfExists(file);
+                }
+            }
+        }
     }
 
     private void save() throws IOException {
         StringBuilder text = new StringBuilder();
         text.append(KEY_START).append('=').append(startSequence).append('\n');
+        text.append(KEY_DICT).append('=').append(dictionaryScn).append('\n');
         if (confirmed != null) {
             text.append(KEY_SCN).append('=').append(confirmed.scn()).append('\n');
             text.append(KEY_IDX).append('=').append(confirmed.idx()).append('\n');
         }
-        Path parent = path.toAbsolutePath().getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
-        Path temp = path.resolveSibling(path.getFileName() + ".tmp");
+        Files.createDirectories(path.getParent());
+        write(path, text.toString().getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private static void write(Path file, byte[] bytes) throws IOException {
+        Path temp = file.resolveSibling(file.getFileName() + ".tmp");
         try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                 StandardOpenOption.TRUNCATE_EXISTING)) {
-            ByteBuffer buffer = ByteBuffer.wrap(text.toString().getBytes(StandardCharsets.US_ASCII));
+            ByteBuffer buffer = ByteBuffer.wrap(bytes);
             while (buffer.hasRemaining()) {
                 channel.write(buffer);
             }
             channel.force(true);
         }
-        Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 }

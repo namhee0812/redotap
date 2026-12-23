@@ -22,13 +22,12 @@ public final class StreamServer {
 
     /** 요청 하나의 길이 상한. 깨진 길이 값으로 메모리를 잡지 않기 위한 값이다. */
     private static final int MAX_REQUEST = 1 << 20;
-    private static final int MAX_UNCONFIRMED = 1 << 20;
 
     private final MessageSource source;
     private final Checkpoint checkpoint;
     private final PrintStream log;
-    /** 보냈지만 아직 확인받지 못한 트랜잭션의 (커밋 SCN, 시작 시퀀스). 보낸 순서다. */
-    private final ArrayDeque<long[]> sent = new ArrayDeque<>();
+    /** 읽는 쪽이 알려 온, 아직 확인받지 못한 다시 시작할 자리. 로그 시퀀스마다 많아야 하나라 몇 개 되지 않는다. */
+    private final ArrayDeque<Checkpoint.Restart> points = new ArrayDeque<>();
     /** 접속을 닫으며 보내는 스레드를 멈추는 중. */
     private volatile boolean closing;
 
@@ -91,7 +90,7 @@ public final class StreamServer {
                     }
                     case Proto.REQUEST_CONFIRM -> {
                         if (request.cScn() != null && request.cIdx() != null) {
-                            checkpoint.confirm(new Resume(request.cScn(), request.cIdx()), restartSequenceFor(request.cScn()));
+                            checkpoint.confirm(new Resume(request.cScn(), request.cIdx()), restartFor(request.cScn()));
                             confirms++;
                         }
                     }
@@ -116,8 +115,8 @@ public final class StreamServer {
                 }
                 closing = false;
             }
-            synchronized (sent) {
-                sent.clear();
+            synchronized (points) {
+                points.clear();
             }
         }
     }
@@ -133,15 +132,9 @@ public final class StreamServer {
                 }
 
                 @Override
-                public void transactionSent(long commitScn, long restartSequence) {
-                    synchronized (sent) {
-                        // 같은 커밋 SCN 은 마지막 것만 둔다. 너무 쌓이면 더 넣지 않는다. 시작 시퀀스가 덜 앞으로 갈 뿐이다.
-                        if (!sent.isEmpty() && sent.peekLast()[0] == commitScn) {
-                            sent.pollLast();
-                        }
-                        if (sent.size() < MAX_UNCONFIRMED) {
-                            sent.addLast(new long[] {commitScn, restartSequence});
-                        }
+                public void restartPoint(Checkpoint.Restart point) {
+                    synchronized (points) {
+                        points.addLast(point);
                     }
                 }
             });
@@ -165,18 +158,15 @@ public final class StreamServer {
         }
     }
 
-    /**
-     * 확인받은 커밋 SCN 보다 앞선 커밋 중 마지막 것의 시작 시퀀스. 그 로그부터 읽으면 확인받은 커밋 SCN 이후의
-     * 트랜잭션이 전부 온전히 나온다. 해당하는 것이 없으면 {@link Checkpoint#NO_SEQUENCE}.
-     */
-    private long restartSequenceFor(long confirmedScn) {
-        long sequence = Checkpoint.NO_SEQUENCE;
-        synchronized (sent) {
-            while (!sent.isEmpty() && sent.peekFirst()[0] < confirmedScn) {
-                sequence = sent.pollFirst()[1];
+    /** 확인받은 커밋 SCN 보다 앞선 자리 중 마지막 것. 없으면 NULL. */
+    private Checkpoint.Restart restartFor(long confirmedScn) {
+        Checkpoint.Restart point = null;
+        synchronized (points) {
+            while (!points.isEmpty() && points.peekFirst().scn() < confirmedScn) {
+                point = points.pollFirst();
             }
         }
-        return sequence;
+        return point;
     }
 
     /** 접속이 프레임 경계에서 끝났으면 NULL. */
