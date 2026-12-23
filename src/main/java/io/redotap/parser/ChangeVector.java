@@ -180,6 +180,17 @@ public final class ChangeVector {
         return record.data().getInt(fieldOffsets[n - 1] + at) & 0xFFFF_FFFFL;
     }
 
+    /** 필드 안의 바이트를 복사해 돌려준다. 범위가 필드를 벗어나면 예외. */
+    public byte[] bytes(int n, int at, int length) throws RedoFormatException {
+        if (at < 0 || length < 0 || at + length > fieldLengths[n - 1]) {
+            throw new RedoFormatException("field " + n + " of vector " + OpCodes.toString(opCode()) + " is "
+                    + fieldLengths[n - 1] + " bytes, cannot take " + length + " at " + at);
+        }
+        byte[] out = new byte[length];
+        record.data().get(fieldOffsets[n - 1] + at, out);
+        return out;
+    }
+
     /** n 번째 필드의 길이. n 은 1 부터다. */
     public int fieldLength(int n) {
         return fieldLengths[n - 1];

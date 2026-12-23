@@ -51,6 +51,29 @@ public final class DictionaryLoader {
         }
     }
 
+    /** DB 문자셋과 국가 문자셋의 Oracle 이름. */
+    public record DbCharsets(String database, String national) {
+    }
+
+    public static DbCharsets charsets(Connection conn) throws SQLException {
+        String database = null;
+        String national = null;
+        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT PARAMETER, VALUE"
+                + " FROM NLS_DATABASE_PARAMETERS WHERE PARAMETER IN ('NLS_CHARACTERSET', 'NLS_NCHAR_CHARACTERSET')")) {
+            while (rs.next()) {
+                if (rs.getString(1).equals("NLS_CHARACTERSET")) {
+                    database = rs.getString(2);
+                } else {
+                    national = rs.getString(2);
+                }
+            }
+        }
+        if (database == null || national == null) {
+            throw new SQLException("NLS_DATABASE_PARAMETERS has no character set rows");
+        }
+        return new DbCharsets(database, national);
+    }
+
     /**
      * owners 의 객체를 scn 시점으로 읽는다. owners 는 대소문자까지 같은 사용자 이름이다.
      * 없는 소유자는 건너뛰므로, 읽은 소유자는 결과의 users() 로 확인한다.

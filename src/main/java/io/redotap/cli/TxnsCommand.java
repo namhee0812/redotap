@@ -1,7 +1,10 @@
 package io.redotap.cli;
 
+import io.redotap.common.RedoFormatException;
 import io.redotap.common.Scn;
-import io.redotap.parser.OpCodes;
+import io.redotap.output.RowChange;
+import io.redotap.output.RowGrouper;
+import io.redotap.output.RowStats;
 import io.redotap.parser.RedoRecord;
 import io.redotap.parser.TxVectors;
 import io.redotap.reader.RedoFile;
@@ -12,6 +15,7 @@ import io.redotap.txn.TxOp;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -29,58 +33,54 @@ public final class TxnsCommand {
     public static int run(RedoFile file, String name, PrintStream out, PrintStream err) throws IOException {
         // 줄이 많아 버퍼를 거친다. out 은 닫지 않고 flush 만 한다.
         PrintStream buffered = new PrintStream(new BufferedOutputStream(out, 1 << 16), false);
+        RowStats rowStats = new RowStats();
         try {
             TransactionAssembler assembler = new TransactionAssembler(file.header().majorVersion(),
-                    tx -> printTransaction(buffered, tx));
+                    tx -> printTransaction(buffered, tx, rowStats));
             LwnPass.Sink sink = lwn -> {
                 for (RedoRecord record : lwn.records()) {
                     assembler.add(record);
                 }
             };
-            return LwnPass.run(file, name, "txns             ", sink, s -> printStats(s, assembler.stats()), buffered, err);
+            return LwnPass.run(file, name, "txns             ", sink, s -> {
+                printStats(s, assembler.stats());
+                row(s, "rows_pieces_key_flag", rowStats.piecesKeyFlag);
+                row(s, "rows_pieces_unparsed", rowStats.piecesUnparsed);
+                row(s, "rows_pieces_without_supp_log", rowStats.piecesWithoutSuppLog);
+                row(s, "rows_pieces_group_mismatch", rowStats.piecesGroupMismatch);
+                row(s, "rows_incomplete", rowStats.rowsIncomplete);
+            }, buffered, err);
         } finally {
             buffered.flush();
         }
     }
 
-    /** 행의 머리 조각만 행 하나로 센다. 이주된 행의 나머지 조각은 세지 않는다. */
-    private static int headPiece(int rowFlags) {
-        return rowFlags < 0 || (rowFlags & TxVectors.ROW_FLAG_HEAD) != 0 ? 1 : 0;
+    private static int index(RowChange.Kind kind) {
+        return kind == RowChange.Kind.INSERT ? INSERT : kind == RowChange.Kind.DELETE ? DELETE : UPDATE;
     }
 
-    private static void printTransaction(PrintStream out, Transaction tx) {
+    private static void printTransaction(PrintStream out, Transaction tx, RowStats rowStats) {
         out.println("T " + tx.xid() + " " + (tx.rolledBack() ? "R" : "C") + " " + Scn.toString(tx.beginScn()) + " "
                 + Scn.toString(tx.commitScn()) + " " + tx.ops().size());
         if (tx.rolledBack()) {
             return;
         }
         Map<Long, long[]> rows = new TreeMap<>();
-        for (TxOp op : tx.ops()) {
-            int kind;
-            int count = 1;
-            switch (op.redoOpCode()) {
-                case OpCodes.ROW_INSERT -> {
-                    kind = INSERT;
-                    count = headPiece(TxVectors.insertedRowFlags(op.redo()));
+        try {
+            RowGrouper.group(tx, obj -> true, rowStats, new RowGrouper.Handler() {
+                @Override
+                public void row(RowChange.Kind kind, List<RowGrouper.Piece> pieces) {
+                    rows.computeIfAbsent(pieces.get(0).op().obj(), k -> new long[3])[index(kind)]++;
                 }
-                case OpCodes.ROW_MULTI_INSERT -> {
-                    kind = INSERT;
-                    count = TxVectors.rowCount(op.redo());
+
+                @Override
+                public void multi(TxOp op, RowChange.Kind kind) {
+                    rows.computeIfAbsent(op.obj(), k -> new long[3])[index(kind)] += TxVectors.rowCount(op.redo());
                 }
-                case OpCodes.ROW_DELETE -> {
-                    kind = DELETE;
-                    count = headPiece(TxVectors.deletedRowFlags(op.undo()));
-                }
-                case OpCodes.ROW_MULTI_DELETE -> {
-                    kind = DELETE;
-                    count = TxVectors.rowCount(op.redo());
-                }
-                case OpCodes.ROW_UPDATE, OpCodes.ROW_OVERWRITE -> kind = UPDATE;
-                default -> {
-                    continue;
-                }
-            }
-            rows.computeIfAbsent(op.obj(), k -> new long[3])[kind] += count;
+            });
+        } catch (RedoFormatException e) {
+            // 묶는 쪽은 해석하지 못한 조각을 세고 넘기므로 여기까지 오지 않는다.
+            throw new IllegalStateException(e);
         }
         rows.forEach((obj, n) -> {
             if (n[INSERT] != 0 || n[UPDATE] != 0 || n[DELETE] != 0) {
@@ -89,7 +89,7 @@ public final class TxnsCommand {
         });
     }
 
-    private static void printStats(PrintStream out, AssemblerStats s) {
+    static void printStats(PrintStream out, AssemblerStats s) {
         row(out, "tx_begun", s.begun);
         row(out, "tx_begin_skipped", s.beginSkipped);
         row(out, "tx_committed", s.committed);

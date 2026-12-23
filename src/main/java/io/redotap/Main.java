@@ -3,14 +3,18 @@ package io.redotap;
 import io.redotap.cli.DictCommand;
 import io.redotap.cli.Outcome;
 import io.redotap.cli.RecordsCommand;
+import io.redotap.cli.RowsCommand;
 import io.redotap.cli.TxnsCommand;
 import io.redotap.common.RedoFormatException;
 import io.redotap.common.Scn;
 import io.redotap.reader.RedoFile;
 import io.redotap.reader.RedoFileHeader;
+import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -45,12 +49,14 @@ public final class Main {
         if (args[0].equals("dict")) {
             return runDict(args, out, err, env);
         }
+        if (args[0].equals("rows")) {
+            return runRows(args, out, err, env);
+        }
         if (args.length != 2 || !(args[0].equals("header") || args[0].equals("scan") || args[0].equals("records")
                 || args[0].equals("txns"))) {
             return usage(err);
         }
-        try (RedoFile file = RedoFile.open(Path.of(args[1]))) {
-            printHeader(file, out);
+        return withRedoFile(args[1], out, err, file -> {
             if (args[0].equals("scan")) {
                 return printScan(file, out);
             }
@@ -61,11 +67,25 @@ public final class Main {
                 return TxnsCommand.run(file, args[1], out, err);
             }
             return Outcome.EXIT_OK;
+        });
+    }
+
+    private interface FileBody {
+        int run(RedoFile file) throws IOException, RedoFormatException;
+    }
+
+    /** redo 파일을 열어 헤더를 출력한 뒤 body 를 실행한다. */
+    private static int withRedoFile(String path, PrintStream out, PrintStream err, FileBody body) {
+        try (RedoFile file = RedoFile.open(Path.of(path))) {
+            printHeader(file, out);
+            return body.run(file);
         } catch (IOException e) {
-            err.println("error: cannot read " + args[1] + ": " + e);
+            out.flush();
+            err.println("error: cannot read " + path + ": " + e);
             return Outcome.EXIT_ERROR;
         } catch (RedoFormatException e) {
-            err.println("error: " + args[1] + ": " + e.getMessage());
+            out.flush();
+            err.println("error: " + path + ": " + e.getMessage());
             return Outcome.EXIT_ERROR;
         }
     }
@@ -77,32 +97,72 @@ public final class Main {
         err.println("       redotap txns <redo file>     print the header and assembled transactions");
         err.println("       redotap dict <jdbc url> <db user> <owner>[,<owner>...] [scn]");
         err.println("                                    print the dictionary (password from " + PASSWORD_ENV + ")");
+        err.println("       redotap rows <redo file> <jdbc url> <db user> <owner>[,<owner>...] [scn]");
+        err.println("                                    print committed row changes (password from " + PASSWORD_ENV + ")");
         return Outcome.EXIT_USAGE;
     }
 
-    private static int runDict(String[] args, PrintStream out, PrintStream err, Function<String, String> env) {
-        if (args.length != 4 && args.length != 5) {
-            return usage(err);
+    /** DB 를 읽는 명령의 접속 인자. */
+    private record DbArgs(String url, String user, String password, List<String> owners, Long scn) {
+    }
+
+    /**
+     * args 의 from 번째부터 jdbc url, 사용자, 소유자 목록, (선택) scn 을 읽고 비밀번호를 환경 변수에서 읽는다.
+     * 잘못됐으면 오류를 출력하고 NULL. 이때 종료 코드는 EXIT_USAGE 다.
+     */
+    private static DbArgs dbArgs(String[] args, int from, PrintStream err, Function<String, String> env) {
+        if (args.length != from + 3 && args.length != from + 4) {
+            usage(err);
+            return null;
         }
-        List<String> owners = new ArrayList<>(new LinkedHashSet<>(List.of(args[3].split(","))));
+        List<String> owners = new ArrayList<>(new LinkedHashSet<>(List.of(args[from + 2].split(","))));
         owners.removeIf(String::isEmpty);
         if (owners.isEmpty()) {
-            return usage(err);
+            usage(err);
+            return null;
         }
         Long scn = null;
-        if (args.length == 5) {
+        if (args.length == from + 4) {
             try {
-                scn = Long.parseLong(args[4]);
+                scn = Long.parseLong(args[from + 3]);
             } catch (NumberFormatException e) {
-                return usage(err);
+                usage(err);
+                return null;
             }
         }
         String password = env.apply(PASSWORD_ENV);
         if (password == null || password.isEmpty()) {
             err.println("error: " + PASSWORD_ENV + " is not set");
+            return null;
+        }
+        return new DbArgs(args[from], args[from + 1], password, owners, scn);
+    }
+
+    private static int runDict(String[] args, PrintStream out, PrintStream err, Function<String, String> env) {
+        DbArgs db = dbArgs(args, 1, err, env);
+        if (db == null) {
             return Outcome.EXIT_USAGE;
         }
-        return DictCommand.run(args[1], args[2], password, owners, scn, out, err);
+        return DictCommand.run(db.url(), db.user(), db.password(), db.owners(), db.scn(), out, err);
+    }
+
+    private static int runRows(String[] args, PrintStream out, PrintStream err, Function<String, String> env) {
+        DbArgs db = dbArgs(args, 2, err, env);
+        if (db == null) {
+            return Outcome.EXIT_USAGE;
+        }
+        // 값에 비 ASCII 문자가 있어 실행 환경의 기본 문자셋을 따르지 않는다.
+        PrintStream utfOut = new PrintStream(new BufferedOutputStream(out, 1 << 16), false, StandardCharsets.UTF_8);
+        PrintStream utfErr = new PrintStream(err, true, StandardCharsets.UTF_8);
+        try {
+            RowsCommand command = RowsCommand.load(db.url(), db.user(), db.password(), db.owners(), db.scn());
+            return withRedoFile(args[1], utfOut, utfErr, file -> command.run(file, args[1], utfOut, utfErr));
+        } catch (SQLException | RedoFormatException e) {
+            utfErr.println("error: " + e.getMessage());
+            return Outcome.EXIT_ERROR;
+        } finally {
+            utfOut.flush();
+        }
     }
 
     private static void printHeader(RedoFile file, PrintStream out) {

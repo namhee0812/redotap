@@ -36,6 +36,26 @@ public final class TxRedo {
         return make(5, 1, usnClass(usn), id.array(), head(obj, slot, 0), new byte[0], address.array());
     }
 
+    /** 행 값을 담은 5.1. rest 는 KDO 필드와 그 뒤 필드들이다. 데이터 객체 번호는 obj + 1 이다. */
+    public static byte[] undoWith(int usn, int slot, long sqn, long obj, byte[]... rest) {
+        ByteBuffer id = field(20);
+        id.putShort(8, (short) usn).putShort(10, (short) slot).putInt(12, (int) sqn);
+        byte[][] fields = new byte[3 + rest.length][];
+        fields[0] = id.array();
+        fields[1] = head(obj, slot, 0);
+        fields[2] = new byte[0];
+        System.arraycopy(rest, 0, fields, 3, rest.length);
+        return make(5, 1, usnClass(usn), fields);
+    }
+
+    /** 행 값을 담은 11.x. rest 는 KDO 필드와 그 뒤 필드들이다. */
+    public static byte[] rowWith(int code, byte[]... rest) {
+        byte[][] fields = new byte[1 + rest.length][];
+        fields[0] = new byte[4];
+        System.arraycopy(rest, 0, fields, 1, rest.length);
+        return make(11, code, 1, fields);
+    }
+
     /** 5.6 또는 5.11. code 는 6 또는 11. */
     public static byte[] rollback(int code, int usn, int slot, long obj) {
         return make(5, code, usnClass(usn), head(obj, slot, 0));

@@ -36,6 +36,11 @@ public final class DictCommand {
         print(dict, map, buffered);
         buffered.flush();
 
+        return checkOwners(dict, owners, err);
+    }
+
+    /** 사전에 없는 소유자를 오류로 내고 종료 코드를 돌려준다. */
+    static int checkOwners(SysDictionary dict, List<String> owners, PrintStream err) {
         List<String> found = dict.users().stream().map(SysUser::name).toList();
         int code = Outcome.EXIT_OK;
         for (String owner : owners) {
