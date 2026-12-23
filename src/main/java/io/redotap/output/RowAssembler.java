@@ -33,10 +33,15 @@ public final class RowAssembler {
     private static final int IMAGE_NULL = 0xFF;
     private static final int IMAGE_LONG = 0xFE;
 
-    private final TableMap tables;
+    private TableMap tables;
     private final RowStats stats = new RowStats();
 
     public RowAssembler(TableMap tables) {
+        this.tables = tables;
+    }
+
+    /** 사전이 바뀐 뒤 새 표로 바꾼다. 그 뒤에 조립하는 트랜잭션부터 적용된다. */
+    public void tables(TableMap tables) {
         this.tables = tables;
     }
 

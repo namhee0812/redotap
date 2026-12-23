@@ -85,7 +85,7 @@ public final class ValueDecoder {
     }
 
     /** 지수 1바이트와 100진수 자릿값들. 음수는 값을 뒤집어 저장하고 끝에 0x66 이 붙을 수 있다. */
-    static String number(byte[] v) throws RedoFormatException {
+    public static String number(byte[] v) throws RedoFormatException {
         int first = v[0] & 0xFF;
         if (v.length == 1) {
             if (first == 0x80) {
@@ -187,6 +187,11 @@ public final class ValueDecoder {
         boolean negative = days < 0 || h < 0 || m < 0 || s < 0 || nanos < 0;
         return (negative ? "-" : "+") + Math.abs(days) + String.format(" %02d:%02d:%02d.%09d", Math.abs(h), Math.abs(m),
                 Math.abs(s), Math.abs(nanos));
+    }
+
+    /** DB 문자셋. */
+    public Charset databaseCharset() {
+        return database;
     }
 
     /** 문자 타입이 쓰는 문자셋 이름. 진단 출력용. */

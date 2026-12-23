@@ -6,6 +6,7 @@ import io.redotap.dict.DictionaryLoader;
 import io.redotap.dict.SysCol;
 import io.redotap.dict.SysDictionary;
 import io.redotap.dict.TableMap;
+import io.redotap.output.DictionaryTracker;
 import io.redotap.output.RowAssembler;
 import io.redotap.output.RowChange;
 import io.redotap.output.RowStats;
@@ -37,6 +38,8 @@ public final class RowsCommand {
     private final List<String> owners;
     private final RowAssembler rows;
     private final ValueDecoder decoder;
+    private final DictionaryTracker tracker;
+    private long dictionaryRebuilds;
     private long decodeErrors;
     private long valuesWithoutColumn;
     private long unsupportedTypeValues;
@@ -46,6 +49,7 @@ public final class RowsCommand {
         this.owners = owners;
         this.rows = new RowAssembler(TableMap.build(dict, (owner, name) -> true));
         this.decoder = decoder;
+        this.tracker = new DictionaryTracker(dict, decoder.databaseCharset(), owners);
     }
 
     /** DB 에서 사전과 문자셋을 읽고 접속을 닫는다. scn 이 NULL 이면 현재 SCN 으로 읽는다. */
@@ -56,6 +60,7 @@ public final class RowsCommand {
         try (Connection conn = DriverManager.getConnection(url, user, password)) {
             long at = scn != null ? scn : DictionaryLoader.currentScn(conn);
             dict = DictionaryLoader.load(conn, at, owners);
+            DictionaryLoader.loadSystemTables(conn, dict);
             charsets = DictionaryLoader.charsets(conn);
         }
         return new RowsCommand(dict, owners, new ValueDecoder(charsets.database(), charsets.national()));
@@ -73,24 +78,40 @@ public final class RowsCommand {
             for (RedoRecord record : lwn.records()) {
                 assembler.add(record);
                 for (Transaction tx : committed) {
-                    for (RowChange row : rows.assemble(tx)) {
-                        printRow(out, err, tx, row);
+                    List<RowChange> changes = rows.assemble(tx);
+                    for (RowChange row : changes) {
+                        // 사전 테이블의 행은 표시를 달리해 낸다.
+                        printRow(out, err, tx, row, DictionaryTracker.isSystemTable(row.table()) ? "S" : "");
+                    }
+                    // 사전을 읽은 시점까지의 변경은 읽은 사전에 이미 들어 있다.
+                    if (tx.commitScn() > dict.scn() && tracker.apply(changes)) {
+                        rows.tables(TableMap.build(dict, (o, n) -> true));
+                        dictionaryRebuilds++;
                     }
                 }
                 committed.clear();
             }
         };
         int code = LwnPass.run(file, name, "rows             ", sink, s -> {
+            s.println("dict_final_begin");
+            DictCommand.print(dict, TableMap.build(dict, (o, n) -> !o.equals(DictionaryLoader.SYSTEM_OWNER)), s);
+            s.println("dict_final_end");
             TxnsCommand.printStats(s, assembler.stats());
             printStats(s);
+            s.println("dict_rows_inserted\t" + tracker.rowsInserted);
+            s.println("dict_rows_updated\t" + tracker.rowsUpdated);
+            s.println("dict_rows_deleted\t" + tracker.rowsDeleted);
+            s.println("dict_rows_not_held\t" + tracker.rowsNotHeld);
+            s.println("dict_rows_failed\t" + tracker.rowsFailed);
+            s.println("dict_rebuilds\t" + dictionaryRebuilds);
         }, out, err);
         out.flush();
         int ownerCode = DictCommand.checkOwners(dict, owners, err);
         return code != Outcome.EXIT_OK ? code : ownerCode;
     }
 
-    private void printRow(PrintStream out, PrintStream err, Transaction tx, RowChange row) {
-        out.println(String.join("\t", "R", tx.xid().toString(), Scn.toString(tx.commitScn()),
+    private void printRow(PrintStream out, PrintStream err, Transaction tx, RowChange row, String tag) {
+        out.println(String.join("\t", tag + "R", tx.xid().toString(), Scn.toString(tx.commitScn()),
                 row.kind().name().substring(0, 1), row.table().owner(), row.table().name(), Long.toString(row.obj()),
                 Long.toString(row.dataObj()), Long.toString(row.bdba() >>> FILE_SHIFT),
                 Long.toString(row.bdba() & BLOCK_MASK), Integer.toString(row.slot())));
@@ -101,13 +122,13 @@ public final class RowsCommand {
             }
         }
         for (int i = 0; i < columns.length; i++) {
-            printValue(out, err, row, columns[i], "B", row.before()[i]);
-            printValue(out, err, row, columns[i], "A", row.after()[i]);
+            printValue(out, err, row, columns[i], tag, "B", row.before()[i]);
+            printValue(out, err, row, columns[i], tag, "A", row.after()[i]);
         }
     }
 
     /** value 가 NULL 이면 redo 에 없는 값이라 내지 않는다. */
-    private void printValue(PrintStream out, PrintStream err, RowChange row, SysCol column, String side,
+    private void printValue(PrintStream out, PrintStream err, RowChange row, SysCol column, String tag, String side,
             byte[] value) {
         if (value == null) {
             return;
@@ -122,7 +143,7 @@ public final class RowsCommand {
             hex = HexFormat.of().formatHex(value);
             text = decode(err, row, column, value);
         }
-        out.println(String.join("\t", "C", side, Integer.toString(column.segCol()), Integer.toString(column.type()), hex,
+        out.println(String.join("\t", tag + "C", side, Integer.toString(column.segCol()), Integer.toString(column.type()), hex,
                 text, column.name()));
     }
 

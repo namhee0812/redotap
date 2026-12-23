@@ -52,7 +52,7 @@ public final class DictCommand {
         return code;
     }
 
-    private static void print(SysDictionary dict, TableMap map, PrintStream out) {
+    static void print(SysDictionary dict, TableMap map, PrintStream out) {
         line(out, "scn", dict.scn());
         for (SysUser u : dict.users()) {
             line(out, "owner", u.name(), u.user());

@@ -112,6 +112,50 @@ public final class DictionaryLoader {
         return dict;
     }
 
+    /** redo 에서 변경을 따라가는 사전 테이블. 전부 SYS 소유다. */
+    public static final String SYSTEM_OWNER = "SYS";
+    public static final List<String> SYSTEM_TABLES = List.of("USER$", "OBJ$", "TAB$", "COL$",
+            "TABPART$", "TABCOMPART$", "TABSUBPART$");
+
+    private static final String SYSTEM_NAMES = "('USER$', 'OBJ$', 'TAB$', 'COL$', 'TABPART$', 'TABCOMPART$', 'TABSUBPART$')";
+    private static final String SQL_SYSTEM_OBJ = "SELECT O.ROWID, O.OWNER#, O.OBJ#, O.DATAOBJ#, O.NAME, O.TYPE#,"
+            + " MOD(O.FLAGS, " + LOW64 + ") FROM SYS.OBJ$ AS OF SCN ? O"
+            + " WHERE O.OWNER# = ? AND O.TYPE# = 2 AND O.NAME IN " + SYSTEM_NAMES;
+    private static final String SQL_SYSTEM_TAB = "SELECT T.ROWID, T.OBJ#, T.DATAOBJ#, T.TS#, T.CLUCOLS, MOD(T.FLAGS, " + LOW64
+            + "), MOD(T.PROPERTY, " + LOW64 + ") FROM SYS.OBJ$ AS OF SCN ? O JOIN SYS.TAB$ AS OF SCN ? T ON O.OBJ# = T.OBJ#"
+            + " WHERE O.OWNER# = ? AND O.TYPE# = 2 AND O.NAME IN " + SYSTEM_NAMES;
+    private static final String SQL_SYSTEM_COL = "SELECT C.ROWID, C.OBJ#, C.COL#, C.SEGCOL#, C.INTCOL#, C.NAME, C.TYPE#,"
+            + " C.LENGTH, C.PRECISION#, C.SCALE, C.CHARSETFORM, C.CHARSETID, C.NULL$, MOD(C.PROPERTY, " + LOW64 + ")"
+            + " FROM SYS.OBJ$ AS OF SCN ? O JOIN SYS.COL$ AS OF SCN ? C ON O.OBJ# = C.OBJ#"
+            + " WHERE O.OWNER# = ? AND O.TYPE# = 2 AND O.NAME IN " + SYSTEM_NAMES;
+
+    /** 사전 테이블 자신의 정의를 dict 에 더한다. redo 에 찍힌 사전 테이블의 행을 풀 때 쓴다. */
+    public static void loadSystemTables(Connection conn, SysDictionary dict) throws SQLException {
+        long scn = dict.scn();
+        SysUser sys = null;
+        try (PreparedStatement st = conn.prepareStatement(SQL_USER)) {
+            st.setLong(1, scn);
+            st.setString(2, SYSTEM_OWNER);
+            try (ResultSet rs = st.executeQuery()) {
+                if (rs.next()) {
+                    sys = new SysUser(rs.getString(1), rs.getLong(2), rs.getString(3));
+                }
+            }
+        }
+        if (sys == null) {
+            throw new SQLException("user " + SYSTEM_OWNER + " not found in SYS.USER$");
+        }
+        dict.put(sys);
+        query(conn, SQL_SYSTEM_OBJ, 1, scn, sys.user(), rs -> dict.put(new SysObj(rs.getString(1), rs.getLong(2),
+                rs.getLong(3), rs.getLong(4), rs.getString(5), rs.getInt(6), low64(rs, 7))));
+        query(conn, SQL_SYSTEM_TAB, 2, scn, sys.user(), rs -> dict.put(new SysTab(rs.getString(1), rs.getLong(2),
+                rs.getLong(3), rs.getLong(4), rs.getInt(5), low64(rs, 6), low64(rs, 7))));
+        query(conn, SQL_SYSTEM_COL, 2, scn, sys.user(), rs -> dict.put(new SysCol(rs.getString(1), rs.getLong(2),
+                rs.getInt(3), rs.getInt(4), rs.getInt(5), rs.getString(6), rs.getInt(7), rs.getInt(8),
+                intOrNone(rs, 9), intOrNone(rs, 10), rs.getInt(11), rs.getInt(12), rs.getInt(13) == 0,
+                low64(rs, 14))));
+    }
+
     private interface RowHandler {
         void accept(ResultSet rs) throws SQLException;
     }
