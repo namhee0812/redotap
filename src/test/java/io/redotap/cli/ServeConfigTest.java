@@ -43,6 +43,7 @@ class ServeConfigTest {
     void readsEveryKey() throws Exception {
         ServeConfig config = load(write(BASE + "db.password=pw\n", "rw-------"), Map.of());
         assertEquals(50917, config.port());
+        assertEquals(ServeConfig.DEFAULT_POLL_INTERVAL_MILLIS, config.pollIntervalMillis());
         assertEquals("jdbc:oracle:thin:@//h:1521/s", config.dbUrl());
         assertEquals("cdc", config.dbUser());
         assertEquals("pw", config.dbPassword());
@@ -112,6 +113,14 @@ class ServeConfigTest {
             assertTrue(failure(without, "rw-------", env).contains("missing " + key), key);
             assertTrue(failure(without + key + "=  \n", "rw-------", env).contains("missing " + key), key);
         }
+    }
+
+    @Test
+    void pollIntervalMustBeANumberInRange() throws IOException {
+        Map<String, String> env = Map.of(ServeConfig.PASSWORD_ENV, "pw");
+        assertTrue(failure(BASE + "poll.interval.ms=abc\n", "rw-------", env).contains("not a number"));
+        assertTrue(failure(BASE + "poll.interval.ms=0\n", "rw-------", env).contains("out of range"));
+        assertTrue(failure(BASE + "poll.interval.ms=60001\n", "rw-------", env).contains("out of range"));
     }
 
     @Test

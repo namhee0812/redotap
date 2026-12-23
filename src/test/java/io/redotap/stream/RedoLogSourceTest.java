@@ -130,7 +130,7 @@ class RedoLogSourceTest {
     /** want 개의 메시지를 받으면 멈춘다. 그만큼 오지 않으면 시간 제한으로 실패한다. */
     private void run(Checkpoint checkpoint, Resume from, int want) throws Exception {
         RedoLogSource source = new RedoLogSource(finder, dictionaries, checkpoint, List.of("APP"),
-                new PrintStream(logBytes, true));
+                new PrintStream(logBytes, true), 20);
         Thread runner = Thread.currentThread();
         Thread watchdog = new Thread(() -> {
             try {
@@ -266,7 +266,7 @@ class RedoLogSourceTest {
         Checkpoint checkpoint = checkpoint();
         checkpoint.restart(new Checkpoint.Restart(11, 1012, DictionaryCodec.encode(dictionary(1012), 1012)));
         RedoLogSource source = new RedoLogSource(finder, dictionaries, checkpoint, List.of("APP"),
-                new PrintStream(logBytes, true));
+                new PrintStream(logBytes, true), 20);
         RedoFormatException e = assertThrows(RedoFormatException.class,
                 () -> source.run(new Resume(1011, 0L), null));
         assertTrue(e.getMessage().contains("before the restart point"));
@@ -276,7 +276,7 @@ class RedoLogSourceTest {
     void positionBeforeTheFirstLogIsRefusedOnFirstStart() throws Exception {
         twoLogs();
         RedoLogSource source = new RedoLogSource(finder, dictionaries, checkpoint(), List.of("APP"),
-                new PrintStream(logBytes, true));
+                new PrintStream(logBytes, true), 20);
         RedoFormatException e = assertThrows(RedoFormatException.class, () -> source.run(new Resume(999, 0L), null));
         assertTrue(e.getMessage().contains("is before sequence 10"));
     }
@@ -329,7 +329,7 @@ class RedoLogSourceTest {
         first.startBlock().add(lwnRecord(1020, 1, 1, 1, 2, 1020, begin(2, 3, 5)));
         write(first, "redo10", 10, 1000, 2000);
         RedoLogSource source = new RedoLogSource(finder, dictionaries, checkpoint(), List.of("APP"),
-                new PrintStream(logBytes, true));
+                new PrintStream(logBytes, true), 20);
         RedoFormatException e = assertThrows(RedoFormatException.class, () -> source.run(new Resume(1000, 0L),
                 new MessageSource.Sink() {
                     @Override

@@ -14,5 +14,8 @@ db.password=
 # 내보낼 테이블의 소유자. 여럿이면 쉼표로 나눈다.
 owners=DBZTEST
 
+# 로그 끝까지 읽은 뒤 새 redo 를 다시 확인하기까지 쉬는 시간(ms). 없으면 50.
+#poll.interval.ms=50
+
 # 받는 쪽이 확인한 위치와 다시 읽기 시작할 로그 시퀀스를 적는 파일
 checkpoint.file=work/redotap.chk

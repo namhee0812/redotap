@@ -37,21 +37,23 @@ import java.util.TreeMap;
  */
 public final class RedoLogSource implements MessageSource {
 
-    private static final long POLL_MILLIS = 500;
 
     private final LogFinder finder;
     private final Checkpoint checkpoint;
     private final DictionarySource dictionaries;
     private final List<String> owners;
     private final PrintStream log;
+    private final long pollMillis;
 
+    /** pollMillis 는 로그 끝에서 새 redo 를 다시 확인하기까지 쉬는 시간이다. */
     public RedoLogSource(LogFinder finder, DictionarySource dictionaries, Checkpoint checkpoint, List<String> owners,
-            PrintStream log) {
+            PrintStream log, long pollMillis) {
         this.finder = finder;
         this.dictionaries = dictionaries;
         this.checkpoint = checkpoint;
         this.owners = owners;
         this.log = log;
+        this.pollMillis = pollMillis;
     }
 
     /** redo 의 시각 원값을 epoch 나노초로 바꾼다. 원값은 DB 서버의 지역 시각이라 실행 환경의 시간대로 읽는다. */
@@ -193,7 +195,7 @@ public final class RedoLogSource implements MessageSource {
                 path = null;
                 log.println("moving to sequence " + sequence);
             } else if (!progress) {
-                Thread.sleep(POLL_MILLIS);
+                Thread.sleep(pollMillis);
             }
             if (Thread.interrupted()) {
                 throw new InterruptedException();

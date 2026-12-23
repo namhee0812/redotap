@@ -192,7 +192,7 @@ public final class Main {
             MessageSource source = new RedoLogSource(
                     new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),
                     new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
-                    checkpoint, config.owners(), err);
+                    checkpoint, config.owners(), err, config.pollIntervalMillis());
             try (ServerSocket server = new ServerSocket(config.port())) {
                 new StreamServer(source, checkpoint, err).serve(server);
             }

@@ -19,14 +19,17 @@ import java.util.function.Function;
  * @param port 받는 쪽이 접속하는 포트
  * @param checkpointFile 확인받은 위치를 적는 파일
  * @param owners 내보낼 테이블의 소유자
+ * @param pollIntervalMillis 로그 끝에서 새 redo 를 다시 확인하기까지 쉬는 시간
  */
 public record ServeConfig(int port, Path checkpointFile, String dbUrl, String dbUser, String dbPassword,
-        List<String> owners) {
+        List<String> owners, long pollIntervalMillis) {
+
+    public static final long DEFAULT_POLL_INTERVAL_MILLIS = 50;
 
     public static final String PASSWORD_ENV = "REDOTAP_DB_PASSWORD";
 
     private static final Set<String> KEYS = Set.of("port", "checkpoint.file", "db.url", "db.user",
-            "db.password", "owners");
+            "db.password", "owners", "poll.interval.ms");
 
     /** 설정이 잘못됐을 때. 메시지는 그대로 사용자에게 보여 준다. */
     public static final class InvalidConfigException extends Exception {
@@ -66,6 +69,18 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
         if (owners.isEmpty()) {
             throw new InvalidConfigException("owners in " + file + " is empty");
         }
+        long poll = DEFAULT_POLL_INTERVAL_MILLIS;
+        String pollText = p.getProperty("poll.interval.ms", "").trim();
+        if (!pollText.isEmpty()) {
+            try {
+                poll = Long.parseLong(pollText);
+            } catch (NumberFormatException e) {
+                throw new InvalidConfigException("poll.interval.ms in " + file + " is not a number");
+            }
+            if (poll < 1 || poll > 60_000) {
+                throw new InvalidConfigException("poll.interval.ms in " + file + " is out of range: " + poll);
+            }
+        }
         String password = env.apply(PASSWORD_ENV);
         if (password == null || password.isEmpty()) {
             password = p.getProperty("db.password", "").trim();
@@ -75,7 +90,7 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
             checkPrivate(file);
         }
         return new ServeConfig(port, base.resolve(required(p, file, "checkpoint.file")), required(p, file, "db.url"),
-                required(p, file, "db.user"), password, owners);
+                required(p, file, "db.user"), password, owners, poll);
     }
 
     private static String required(Properties p, Path file, String key) throws InvalidConfigException {
