@@ -1,0 +1,142 @@
+package io.redotap.reader;
+
+import static io.redotap.testutil.RedoFileBuilder.BS;
+import static io.redotap.testutil.RedoFileBuilder.SEQ;
+import static io.redotap.testutil.RedoFileBuilder.newFile;
+import static io.redotap.testutil.RedoFileBuilder.putBlock;
+import static io.redotap.testutil.RedoFileBuilder.sealChecksum;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.redotap.common.RedoFormatException;
+import io.redotap.common.Scn;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class RedoFileTest {
+
+    @TempDir
+    Path dir;
+
+    private Path write(ByteBuffer f, String name) throws IOException {
+        Path p = dir.resolve(name);
+        Files.write(p, f.array());
+        return p;
+    }
+
+    @Test
+    void headerFields() throws Exception {
+        ByteBuffer f = newFile(6, 6, 10271156L);
+        for (long b = 2; b < 6; b++) {
+            putBlock(f, b, SEQ);
+        }
+        try (RedoFile file = RedoFile.open(write(f, "arc"))) {
+            RedoFileHeader h = file.header();
+            assertEquals(BS, h.blockSize());
+            assertEquals(6, h.blockCount());
+            assertEquals(ByteOrder.LITTLE_ENDIAN, h.byteOrder());
+            assertEquals(SEQ, h.sequence());
+            assertEquals(19, h.majorVersion());
+            assertEquals(0x9ABCDEF0L, h.dbId());
+            assertEquals("O19C", h.dbName());
+            assertEquals("T 0001, S 0000000120", h.description());
+            assertEquals(1, h.thread());
+            assertEquals((2L << 32) + 10251433L, h.firstScn());
+            assertEquals(10271156L, h.nextScn());
+            assertTrue(h.usedBlocksKnown());
+
+            RedoFile.ScanResult r = file.scan();
+            assertTrue(r.complete());
+            assertEquals(4, r.validBlocks());
+            assertEquals(6, r.stopBlock());
+        }
+    }
+
+    @Test
+    void onlineLogStopsAtBlockFromOlderSequence() throws Exception {
+        ByteBuffer f = newFile(6, RedoFileHeader.USED_BLOCKS_UNKNOWN, Scn.NONE);
+        putBlock(f, 2, SEQ);
+        putBlock(f, 3, SEQ);
+        putBlock(f, 4, SEQ - 3);
+        putBlock(f, 5, SEQ - 3);
+        try (RedoFile file = RedoFile.open(write(f, "online"))) {
+            assertFalse(file.header().usedBlocksKnown());
+            assertTrue(Scn.isNone(file.header().nextScn()));
+            RedoFile.ScanResult r = file.scan();
+            assertEquals(2, r.validBlocks());
+            assertEquals(4, r.stopBlock());
+            assertEquals(BlockStatus.NOT_WRITTEN, r.stopStatus());
+        }
+    }
+
+    @Test
+    void scanReportsEachBadBlockKind() throws Exception {
+        ByteBuffer overwritten = newFile(4, 4, 1);
+        putBlock(overwritten, 2, SEQ);
+        putBlock(overwritten, 3, SEQ + 1);
+        try (RedoFile file = RedoFile.open(write(overwritten, "ow"))) {
+            assertEquals(BlockStatus.OVERWRITTEN, file.scan().stopStatus());
+        }
+
+        ByteBuffer badSum = newFile(4, 4, 1);
+        putBlock(badSum, 2, SEQ);
+        putBlock(badSum, 3, SEQ);
+        badSum.put(3 * BS + 100, (byte) 0x5a);
+        try (RedoFile file = RedoFile.open(write(badSum, "sum"))) {
+            RedoFile.ScanResult r = file.scan();
+            assertEquals(BlockStatus.BAD_CHECKSUM, r.stopStatus());
+            assertEquals(1, r.validBlocks());
+        }
+
+        ByteBuffer badNo = newFile(4, 4, 1);
+        putBlock(badNo, 2, SEQ);
+        putBlock(badNo, 3, SEQ - 1);
+        badNo.putInt(3 * BS + 4, 7);
+        sealChecksum(badNo, 3 * BS);
+        try (RedoFile file = RedoFile.open(write(badNo, "no"))) {
+            assertEquals(BlockStatus.BAD_BLOCK_NUMBER, file.scan().stopStatus());
+        }
+
+        ByteBuffer badSig = newFile(4, 4, 1);
+        putBlock(badSig, 2, SEQ);
+        try (RedoFile file = RedoFile.open(write(badSig, "sig"))) {
+            assertEquals(BlockStatus.BAD_SIGNATURE, file.scan().stopStatus());
+        }
+    }
+
+    @Test
+    void fileShorterThanUsedBlocksIsNotComplete() throws Exception {
+        ByteBuffer f = newFile(4, 10, 1);
+        putBlock(f, 2, SEQ);
+        putBlock(f, 3, SEQ);
+        try (RedoFile file = RedoFile.open(write(f, "short"))) {
+            RedoFile.ScanResult r = file.scan();
+            assertFalse(r.complete());
+            assertTrue(r.shortRead());
+            assertEquals(2, r.validBlocks());
+            assertEquals(4, r.stopBlock());
+            assertNull(r.stopStatus());
+        }
+    }
+
+    @Test
+    void rejectsFilesThatAreNotRedoLogs() throws Exception {
+        ByteBuffer notRedo = ByteBuffer.allocate(4 * BS);
+        assertThrows(RedoFormatException.class, () -> RedoFile.open(write(notRedo, "zero")).close());
+
+        ByteBuffer badHeaderSum = newFile(4, 4, 1);
+        badHeaderSum.put(BS + 300, (byte) 1);
+        assertThrows(RedoFormatException.class, () -> RedoFile.open(write(badHeaderSum, "hsum")).close());
+
+        ByteBuffer tiny = ByteBuffer.allocate(10);
+        assertThrows(RedoFormatException.class, () -> RedoFile.open(write(tiny, "tiny")).close());
+    }
+}

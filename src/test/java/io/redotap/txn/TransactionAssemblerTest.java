@@ -1,0 +1,213 @@
+package io.redotap.txn;
+
+import static io.redotap.testutil.RedoFileBuilder.concat;
+import static io.redotap.testutil.TxRedo.begin;
+import static io.redotap.testutil.TxRedo.commit;
+import static io.redotap.testutil.TxRedo.index;
+import static io.redotap.testutil.TxRedo.rollback;
+import static io.redotap.testutil.TxRedo.row;
+import static io.redotap.testutil.TxRedo.undo;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.redotap.common.RedoFormatException;
+import io.redotap.common.Xid;
+import io.redotap.parser.TestRecords;
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+
+class TransactionAssemblerTest {
+
+    private static final long OBJ = 500;
+    private static final long ADDRESS = 0x01000010L;
+
+    private final List<Transaction> ended = new ArrayList<>();
+    private final TransactionAssembler assembler = new TransactionAssembler(19, ended::add);
+    private long scn = 100;
+
+    private void add(byte[]... vectors) throws RedoFormatException {
+        assembler.add(TestRecords.record(++scn, concat(vectors)));
+    }
+
+    /** 트랜잭션 2.3.7 의 행 연산 하나. */
+    private void op(int code) throws RedoFormatException {
+        add(undo(2, 3, 7, OBJ, ADDRESS), row(code, ADDRESS, 1));
+    }
+
+    @Test
+    void committedTransaction() throws Exception {
+        add(begin(2, 3, 7));
+        op(2);
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(1, ended.size());
+        Transaction tx = ended.get(0);
+        assertEquals(new Xid(2, 3, 7), tx.xid());
+        assertEquals(1, tx.ops().size());
+        assertEquals(OBJ, tx.ops().get(0).obj());
+        assertEquals(101, tx.beginScn());
+        assertEquals(103, tx.commitScn());
+        assertFalse(tx.rolledBack());
+        assertEquals(1, assembler.stats().committed);
+        assertEquals(0, assembler.stats().open);
+    }
+
+    @Test
+    void rollbackFlagMarksTransaction() throws Exception {
+        add(begin(2, 3, 7));
+        add(commit(2, 3, 7, 0x04));
+
+        assertTrue(ended.get(0).rolledBack());
+        assertEquals(1, assembler.stats().rolledBack);
+        assertEquals(0, assembler.stats().committed);
+    }
+
+    @Test
+    void beginWithZeroSequenceIsSkipped() throws Exception {
+        add(begin(2, 3, 0));
+
+        assertEquals(1, assembler.stats().beginSkipped);
+        assertEquals(0, assembler.stats().begun);
+        assertEquals(0, assembler.stats().open);
+    }
+
+    @Test
+    void operationAndEndWithoutBegin() throws Exception {
+        op(2);
+        add(commit(2, 3, 7, 0));
+
+        assertTrue(ended.isEmpty());
+        assertEquals(1, assembler.stats().opsWithoutTransaction);
+        assertEquals(1, assembler.stats().endWithoutTransaction);
+    }
+
+    private void assertReversed(int original, int reverse) throws RedoFormatException {
+        add(begin(2, 3, 7));
+        op(original);
+        add(row(reverse, ADDRESS, 1), rollback(6, 2, 3, OBJ));
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(0, ended.get(0).ops().size());
+        assertEquals(1, assembler.stats().opsRolledBack);
+        assertEquals(0, assembler.stats().rollbackMismatch);
+    }
+
+    @Test
+    void insertIsReversedByDelete() throws Exception {
+        assertReversed(2, 3);
+    }
+
+    @Test
+    void updateIsReversedByUpdate() throws Exception {
+        assertReversed(5, 5);
+    }
+
+    @Test
+    void multiInsertIsReversedByMultiDelete() throws Exception {
+        assertReversed(11, 12);
+    }
+
+    @Test
+    void rollbackOfRowLockIsIgnored() throws Exception {
+        add(begin(2, 3, 7));
+        op(5);
+        add(row(4, ADDRESS, 1), rollback(6, 2, 3, OBJ));
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(1, ended.get(0).ops().size());
+        assertEquals(1, assembler.stats().rollbackIgnored);
+        assertEquals(0, assembler.stats().rollbackMismatch);
+    }
+
+    @Test
+    void mismatchedRollbackKeepsOperation() throws Exception {
+        add(begin(2, 3, 7));
+        op(2);
+        add(row(5, ADDRESS, 1), rollback(6, 2, 3, OBJ));
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(1, ended.get(0).ops().size());
+        assertEquals(1, assembler.stats().rollbackMismatch);
+        assertEquals(0, assembler.stats().opsRolledBack);
+    }
+
+    @Test
+    void rollbackOfOtherObjectIsMismatch() throws Exception {
+        add(begin(2, 3, 7));
+        op(2);
+        add(row(3, ADDRESS, 1), rollback(11, 2, 3, OBJ + 1));
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(1, ended.get(0).ops().size());
+        assertEquals(1, assembler.stats().rollbackMismatch);
+    }
+
+    @Test
+    void rollbackWithoutRemainingOperation() throws Exception {
+        add(begin(2, 3, 7));
+        add(row(3, ADDRESS, 1), rollback(6, 2, 3, OBJ));
+
+        assertEquals(1, assembler.stats().rollbackOnEmpty);
+        assertEquals(0, assembler.stats().opsRolledBack);
+    }
+
+    @Test
+    void indexPairIsNotAdded() throws Exception {
+        add(begin(2, 3, 7));
+        add(undo(2, 3, 7, OBJ, ADDRESS), index());
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(0, ended.get(0).ops().size());
+        assertEquals(1, assembler.stats().indexPairs);
+    }
+
+    @Test
+    void unhandledRowOperationIsSkipped() throws Exception {
+        add(begin(2, 3, 7));
+        op(4);
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(0, ended.get(0).ops().size());
+        assertEquals(1, assembler.stats().opsSkipped);
+    }
+
+    @Test
+    void beginOnOccupiedSlotFails() throws Exception {
+        add(begin(2, 3, 7));
+
+        assertThrows(RedoFormatException.class, () -> add(begin(2, 3, 8)));
+    }
+
+    @Test
+    void undoWithOtherSequenceFails() throws Exception {
+        add(begin(2, 3, 7));
+
+        assertThrows(RedoFormatException.class, () -> add(undo(2, 3, 8, OBJ, ADDRESS), row(2, ADDRESS, 1)));
+    }
+
+    @Test
+    void interleavedTransactionsKeepTheirOwnOperations() throws Exception {
+        add(begin(2, 3, 7));
+        add(begin(4, 3, 9));
+        op(2);
+        add(undo(4, 3, 9, OBJ + 1, ADDRESS), row(3, ADDRESS, 1));
+        op(5);
+        add(commit(4, 3, 9, 0));
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(List.of(new Xid(4, 3, 9), new Xid(2, 3, 7)), ended.stream().map(Transaction::xid).toList());
+        assertEquals(List.of(0x0B03), ended.get(0).ops().stream().map(TxOp::redoOpCode).toList());
+        assertEquals(List.of(0x0B02, 0x0B05), ended.get(1).ops().stream().map(TxOp::redoOpCode).toList());
+    }
+
+    @Test
+    void differentBlockAddressIsCounted() throws Exception {
+        add(begin(2, 3, 7));
+        add(undo(2, 3, 7, OBJ, ADDRESS), row(2, ADDRESS + 1, 1));
+
+        assertEquals(1, assembler.stats().blockAddressMismatch);
+    }
+}
