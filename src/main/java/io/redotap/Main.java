@@ -6,6 +6,7 @@ import io.redotap.cli.RecordsCommand;
 import io.redotap.cli.EventsCommand;
 import io.redotap.stream.Checkpoint;
 import io.redotap.stream.MessageSource;
+import io.redotap.stream.DbDictionarySource;
 import io.redotap.stream.DbLogFinder;
 import io.redotap.stream.RedoLogSource;
 import io.redotap.dict.DictionaryLoader;
@@ -189,8 +190,9 @@ public final class Main {
             }
             Checkpoint checkpoint = new Checkpoint(config.checkpointFile());
             MessageSource source = new RedoLogSource(
-                    new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()), checkpoint, config.dbUrl(),
-                    config.dbUser(), config.dbPassword(), config.owners(), err);
+                    new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),
+                    new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
+                    checkpoint, config.owners(), err);
             try (ServerSocket server = new ServerSocket(config.port())) {
                 new StreamServer(source, checkpoint, err).serve(server);
             }

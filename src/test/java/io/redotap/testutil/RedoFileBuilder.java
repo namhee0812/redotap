@@ -45,6 +45,11 @@ public final class RedoFileBuilder {
 
     /** 파일 헤더와 redo 헤더만 채운 파일. */
     public static ByteBuffer newFile(int blocks, long usedBlocks, long nextScn) {
+        return newFile(blocks, usedBlocks, SEQ, FIRST_SCN, nextScn);
+    }
+
+    /** 시퀀스와 첫 SCN 을 정해서 만든다. */
+    public static ByteBuffer newFile(int blocks, long usedBlocks, long seq, long firstScn, long nextScn) {
         ByteBuffer f = ByteBuffer.allocate(blocks * BS).order(ByteOrder.LITTLE_ENDIAN);
         f.put(0, (byte) 0x00).put(1, (byte) 0x22);
         f.putInt(20, BS).putInt(24, blocks).putInt(28, 0x7a7b7c7d);
@@ -56,9 +61,9 @@ public final class RedoFileBuilder {
         f.put(b1 + 92, "T 0001, S 0000000120".getBytes(StandardCharsets.US_ASCII));
         f.putInt(b1 + 156, (int) usedBlocks);
         f.putShort(b1 + 176, (short) 1);
-        f.putInt(b1 + 180, (int) FIRST_SCN).putShort(b1 + 186, (short) (FIRST_SCN >>> 32));
+        f.putInt(b1 + 180, (int) firstScn).putShort(b1 + 186, (short) (firstScn >>> 32));
         f.putInt(b1 + 192, (int) nextScn).putShort(b1 + 198, (short) (nextScn >>> 32));
-        putBlock(f, 1, SEQ);
+        putBlock(f, 1, seq);
         return f;
     }
 
@@ -170,13 +175,18 @@ public final class RedoFileBuilder {
 
     /** 채운 블록까지를 쓰인 블록으로 하는 파일을 쓴다. */
     public Path write(Path path, long nextScn) throws IOException {
+        return write(path, SEQ, FIRST_SCN, nextScn);
+    }
+
+    /** 시퀀스와 첫 SCN 을 정해서 쓴다. */
+    public Path write(Path path, long seq, long firstScn, long nextScn) throws IOException {
         int total = 2 + blocks.size();
-        ByteBuffer f = newFile(total, total, nextScn);
+        ByteBuffer f = newFile(total, total, seq, firstScn, nextScn);
         for (int i = 0; i < blocks.size(); i++) {
             long blockNo = 2 + i;
             int at = (int) (blockNo * BS);
             f.put(at, blocks.get(i));
-            putBlockHeader(f, blockNo, SEQ);
+            putBlockHeader(f, blockNo, seq);
             sealChecksum(f, at);
         }
         Files.write(path, f.array());

@@ -23,8 +23,6 @@ import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -43,19 +41,15 @@ public final class RedoLogSource implements MessageSource {
 
     private final LogFinder finder;
     private final Checkpoint checkpoint;
-    private final String url;
-    private final String user;
-    private final String password;
+    private final DictionarySource dictionaries;
     private final List<String> owners;
     private final PrintStream log;
 
-    public RedoLogSource(LogFinder finder, Checkpoint checkpoint, String url, String user, String password,
-            List<String> owners, PrintStream log) {
+    public RedoLogSource(LogFinder finder, DictionarySource dictionaries, Checkpoint checkpoint, List<String> owners,
+            PrintStream log) {
         this.finder = finder;
+        this.dictionaries = dictionaries;
         this.checkpoint = checkpoint;
-        this.url = url;
-        this.user = user;
-        this.password = password;
         this.owners = owners;
         this.log = log;
     }
@@ -95,16 +89,8 @@ public final class RedoLogSource implements MessageSource {
 
         /** saved 가 NULL 이면 사전을 DB 에서 로그의 첫 SCN 시점으로 읽는다. */
         Reading(RedoFileHeader header, byte[] saved) throws SQLException, RedoFormatException, IOException {
-            DictionaryLoader.DbCharsets charsets;
-            try (Connection conn = DriverManager.getConnection(url, user, password)) {
-                if (saved != null) {
-                    dict = DictionaryCodec.decode(saved);
-                } else {
-                    dict = DictionaryLoader.load(conn, header.firstScn(), owners);
-                    DictionaryLoader.loadSystemTables(conn, dict);
-                }
-                charsets = DictionaryLoader.charsets(conn);
-            }
+            dict = saved != null ? DictionaryCodec.decode(saved) : dictionaries.load(header.firstScn());
+            DictionaryLoader.DbCharsets charsets = dictionaries.charsets();
             pointSequence = header.sequence();
             ValueDecoder decoder = new ValueDecoder(charsets.database(), charsets.national());
             rows = new RowPipeline(dict, decoder.databaseCharset(), owners);
