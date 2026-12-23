@@ -4,6 +4,11 @@ import io.redotap.cli.DictCommand;
 import io.redotap.cli.Outcome;
 import io.redotap.cli.RecordsCommand;
 import io.redotap.cli.EventsCommand;
+import io.redotap.stream.Checkpoint;
+import io.redotap.stream.MessageSource;
+import io.redotap.stream.RedoFileSource;
+import io.redotap.stream.StreamServer;
+import java.net.ServerSocket;
 import io.redotap.cli.RowsCommand;
 import io.redotap.cli.TxnsCommand;
 import io.redotap.common.RedoFormatException;
@@ -49,6 +54,9 @@ public final class Main {
         }
         if (args[0].equals("dict")) {
             return runDict(args, out, err, env);
+        }
+        if (args[0].equals("serve")) {
+            return runServe(args, err, env);
         }
         if (args[0].equals("rows") || args[0].equals("events")) {
             return runRows(args, out, err, env);
@@ -102,6 +110,8 @@ public final class Main {
         err.println("                                    print committed row changes (password from " + PASSWORD_ENV + ")");
         err.println("       redotap events <redo file> <jdbc url> <db user> <owner>[,<owner>...] [scn]");
         err.println("                                    print committed transactions as stream messages");
+        err.println("       redotap serve <port> <checkpoint file> <redo file> <jdbc url> <db user> <owner>[,<owner>...]");
+        err.println("                                    serve stream messages from one redo file, following it as it grows");
         return Outcome.EXIT_USAGE;
     }
 
@@ -147,6 +157,31 @@ public final class Main {
             return Outcome.EXIT_USAGE;
         }
         return DictCommand.run(db.url(), db.user(), db.password(), db.owners(), db.scn(), out, err);
+    }
+
+    /** 스트림 서버를 띄운다. 죽일 때까지 돌아오지 않는다. */
+    private static int runServe(String[] args, PrintStream err, Function<String, String> env) {
+        if (args.length != 7) {
+            return usage(err);
+        }
+        DbArgs db = dbArgs(new String[] {args[4], args[5], args[6]}, 0, err, env);
+        int port;
+        try {
+            port = Integer.parseInt(args[1]);
+        } catch (NumberFormatException e) {
+            return usage(err);
+        }
+        if (db == null) {
+            return Outcome.EXIT_USAGE;
+        }
+        MessageSource source = new RedoFileSource(Path.of(args[3]), db.url(), db.user(), db.password(), db.owners());
+        try (ServerSocket server = new ServerSocket(port)) {
+            new StreamServer(source, new Checkpoint(Path.of(args[2])), err).serve(server);
+            return Outcome.EXIT_OK;
+        } catch (IOException e) {
+            err.println("error: " + e);
+            return Outcome.EXIT_ERROR;
+        }
     }
 
     private static int runRows(String[] args, PrintStream out, PrintStream err, Function<String, String> env) {

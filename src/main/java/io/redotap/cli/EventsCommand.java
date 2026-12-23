@@ -3,13 +3,13 @@ package io.redotap.cli;
 import io.redotap.common.RedoFormatException;
 import io.redotap.dict.DictionaryLoader;
 import io.redotap.dict.SysDictionary;
-import io.redotap.output.DictionaryTracker;
 import io.redotap.output.EventJson;
-import io.redotap.output.RowChange;
+import io.redotap.output.MessageBuilder;
 import io.redotap.output.RowPipeline;
 import io.redotap.output.ValueDecoder;
 import io.redotap.parser.RedoRecord;
 import io.redotap.reader.RedoFile;
+import io.redotap.stream.RedoFileSource;
 import io.redotap.txn.Transaction;
 import io.redotap.txn.TransactionAssembler;
 import java.io.IOException;
@@ -17,8 +17,6 @@ import java.io.PrintStream;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
-import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -56,22 +54,8 @@ public final class EventsCommand {
         return new EventsCommand(dict, owners, new ValueDecoder(charsets.database(), charsets.national()));
     }
 
-    /** redo 의 시각 원값을 epoch 나노초로 바꾼다. 원값은 DB 서버의 지역 시각이라 실행 환경의 시간대로 읽는다. */
     static long timeNanos(long raw) {
-        long t = raw;
-        int second = (int) (t % 60);
-        t /= 60;
-        int minute = (int) (t % 60);
-        t /= 60;
-        int hour = (int) (t % 24);
-        t /= 24;
-        int day = (int) (t % 31) + 1;
-        t /= 31;
-        int month = (int) (t % 12) + 1;
-        t /= 12;
-        int year = (int) t + 1988;
-        return LocalDateTime.of(year, month, day, hour, minute, second).atZone(ZoneId.systemDefault()).toEpochSecond()
-                * 1_000_000_000L;
+        return RedoFileSource.timeNanos(raw);
     }
 
     /** 헤더 출력 뒤의 본문을 실행하고 종료 코드를 돌려준다. */
@@ -83,30 +67,18 @@ public final class EventsCommand {
                 committed.add(tx);
             }
         });
-        // 위치의 순번은 같은 커밋 SCN 안에서 이어진다.
-        long[] position = {-1, 0};
+        MessageBuilder builder = new MessageBuilder(json);
         LwnPass.Sink sink = lwn -> {
             long time = timeNanos(lwn.timestamp());
             for (RedoRecord record : lwn.records()) {
                 assembler.add(record);
                 for (Transaction tx : committed) {
-                    List<RowChange> changes = new ArrayList<>(rows.process(tx));
-                    changes.removeIf(row -> DictionaryTracker.isSystemTable(row.table()));
-                    if (changes.isEmpty()) {
-                        continue;
+                    List<MessageBuilder.Message> built = builder.build(tx, rows.process(tx), time);
+                    for (MessageBuilder.Message message : built) {
+                        out.println(message.json());
                     }
-                    if (position[0] != tx.commitScn()) {
-                        position[0] = tx.commitScn();
-                        position[1] = 0;
-                    }
-                    transactions++;
-                    out.println(json.begin(head(tx, time, position)));
-                    long num = 0;
-                    for (RowChange row : changes) {
-                        out.println(json.row(head(tx, time, position), row, num++));
-                    }
-                    out.println(json.commit(head(tx, time, position)));
-                    messages += changes.size() + 2;
+                    transactions += built.isEmpty() ? 0 : 1;
+                    messages += built.size();
                 }
                 committed.clear();
             }
@@ -126,9 +98,5 @@ public final class EventsCommand {
         out.flush();
         int ownerCode = DictCommand.checkOwners(dict, owners, err);
         return code != Outcome.EXIT_OK ? code : ownerCode;
-    }
-
-    private static EventJson.Head head(Transaction tx, long time, long[] position) {
-        return new EventJson.Head(tx.commitScn(), time, tx.xid(), position[0], position[1]++);
     }
 }
