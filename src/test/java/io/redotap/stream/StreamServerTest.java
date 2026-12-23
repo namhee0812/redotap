@@ -187,6 +187,19 @@ class StreamServerTest {
     }
 
     @Test
+    void confirmWithoutIndexIsAccepted() throws Exception {
+        try (Socket socket = connect()) {
+            writeFrame(socket, request(Proto.REQUEST_CONTINUE, null, 100L, 0L));
+            readFrame(socket);
+            writeFrame(socket, request(Proto.REQUEST_CONFIRM, null, 120L, null));
+            waitFor(() -> checkpoint.confirmed() != null);
+        }
+        assertEquals(new Resume(120, 0L), checkpoint.confirmed());
+        // 접속을 닫은 뒤에 서버가 적는다.
+        waitFor(() -> logBytes.toString().contains("confirmations received on this connection: 1"));
+    }
+
+    @Test
     void confirmMovesTheRestartPointToTheLastOneBeforeTheConfirmedScn() throws Exception {
         toSend = List.of(new Message(100, 0, "{}"));
         toOffer = List.of(new Checkpoint.Restart(5, 110, new byte[] {1}), new Checkpoint.Restart(6, 119, new byte[] {2}),

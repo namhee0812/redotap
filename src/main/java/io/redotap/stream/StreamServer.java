@@ -89,8 +89,10 @@ public final class StreamServer {
                         sender.start();
                     }
                     case Proto.REQUEST_CONFIRM -> {
-                        if (request.cScn() != null && request.cIdx() != null) {
-                            checkpoint.confirm(new Resume(request.cScn(), request.cIdx()), restartFor(request.cScn()));
+                        // 순번은 쓰지 않는다. 받는 쪽이 늘 0 을 보내고, 0 은 전송에서 빠질 수도 있다.
+                        if (request.cScn() != null) {
+                            long idx = request.cIdx() == null ? 0 : request.cIdx();
+                            checkpoint.confirm(new Resume(request.cScn(), idx), restartFor(request.cScn()));
                             confirms++;
                         }
                     }
