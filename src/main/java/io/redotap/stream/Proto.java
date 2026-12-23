@@ -45,7 +45,7 @@ public final class Proto {
     /** 모르는 필드는 건너뛴다. */
     public static Request decodeRequest(byte[] data) throws RedoFormatException {
         int code = 0;
-        String database = "";
+        String database = null;
         Long scn = null;
         Long cScn = null;
         Long cIdx = null;
