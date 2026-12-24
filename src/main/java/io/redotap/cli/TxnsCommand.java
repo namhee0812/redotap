@@ -61,7 +61,7 @@ public final class TxnsCommand {
 
     private static void printTransaction(PrintStream out, Transaction tx, RowStats rowStats) {
         out.println("T " + tx.xid() + " " + (tx.rolledBack() ? "R" : "C") + " " + Scn.toString(tx.beginScn()) + " "
-                + Scn.toString(tx.commitScn()) + " " + tx.ops().size());
+                + Scn.toString(tx.commitScn()) + " " + tx.opCount());
         if (tx.rolledBack()) {
             return;
         }

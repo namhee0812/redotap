@@ -37,7 +37,7 @@ public final class RowGrouper {
             throws RedoFormatException {
         List<Piece> pending = new ArrayList<>();
         RowChange.Kind kind = null;
-        for (TxOp op : tx.ops()) {
+        for (TxOp op : tx.eachOp()) {
             int code = op.redoOpCode();
             if (op.undo() == null || op.redo() == null || !isRowOp(code)) {
                 continue;

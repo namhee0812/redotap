@@ -44,14 +44,62 @@ public final class TransactionAssembler {
     private final Map<Long, Transaction> open = new HashMap<>();
     private final Set<Long> rollbackWithoutTransactionSeen = new HashSet<>();
     private final AssemblerStats stats = new AssemblerStats();
+    private final TxSwap swap;
+    private long memoryBytes;
 
     /**
      * @param majorVersion redo 의 메이저 버전
      * @param onEnd 끝난 트랜잭션을 받는 쪽. 롤백으로 끝난 것도 받는다
      */
     public TransactionAssembler(int majorVersion, Consumer<Transaction> onEnd) {
+        this(majorVersion, onEnd, null);
+    }
+
+    /**
+     * @param swap 열린 트랜잭션이 메모리에서 기준을 넘으면 연산을 내릴 곳. NULL 이면 내리지 않는다
+     */
+    public TransactionAssembler(int majorVersion, Consumer<Transaction> onEnd, TxSwap swap) {
         this.majorVersion = majorVersion;
         this.onEnd = onEnd;
+        this.swap = swap;
+    }
+
+    /** 열린 트랜잭션들의 연산이 메모리에서 차지하는 크기(어림값). */
+    public long memoryBytes() {
+        return memoryBytes;
+    }
+
+    /** 연산을 넣고, 메모리의 합이 기준을 넘었으면 메모리에 가장 많이 든 트랜잭션부터 파일로 내린다. */
+    private void addOp(Transaction tx, TxOp op) {
+        long before = tx.memoryBytes();
+        tx.add(op);
+        memoryBytes += tx.memoryBytes() - before;
+        stats.opsAdded++;
+        if (swap == null || memoryBytes <= swap.limitBytes()) {
+            return;
+        }
+        // 기준 바로 밑에서 연산마다 내리지 않도록 여유를 두고 내린다.
+        long target = swap.limitBytes() / 4 * 3;
+        while (memoryBytes > target) {
+            Transaction largest = null;
+            for (Transaction candidate : open.values()) {
+                if (largest == null || candidate.memoryBytes() > largest.memoryBytes()) {
+                    largest = candidate;
+                }
+            }
+            if (largest == null || largest.memoryBytes() == 0) {
+                return;
+            }
+            memoryBytes -= largest.memoryBytes();
+            largest.swapOut(swap);
+        }
+    }
+
+    /** 마지막 연산을 뺀다. 내린 연산을 메모리로 올렸을 수 있어 앞뒤의 크기를 다시 맞춘다. */
+    private void removeLastOp(Transaction tx, long beforeLookup) {
+        tx.removeLastOp();
+        memoryBytes += tx.memoryBytes() - beforeLookup;
+        stats.opsRolledBack++;
     }
 
     /** 열려 있는 트랜잭션 중 가장 이른 시작 SCN. 열린 것이 없으면 {@link Scn#NONE}. */
@@ -265,7 +313,9 @@ public final class TransactionAssembler {
         boolean rollback = TxVectors.commitIsRollback(v);
         tx.end(v.record().scn(), rollback);
         open.remove(key);
+        memoryBytes -= tx.memoryBytes();
         if (rollback) {
+            tx.discard();
             stats.rolledBack++;
         } else {
             stats.committed++;
@@ -285,8 +335,7 @@ public final class TransactionAssembler {
             case OpCodes.SESSION_INFO, OpCodes.SESSION_INFO_2, OpCodes.ROW_INSERT, OpCodes.ROW_DELETE, OpCodes.ROW_UPDATE,
                     OpCodes.ROW_OVERWRITE, OpCodes.ROW_FORWARD, OpCodes.ROW_MULTI_INSERT, OpCodes.ROW_MULTI_DELETE,
                     OpCodes.ROW_SUPPLEMENTAL, OpCodes.ROW_COMPRESSED -> {
-                tx.add(new TxOp(undo, redo, head.obj(), head.dataObj()));
-                stats.opsAdded++;
+                addOp(tx, new TxOp(undo, redo, head.obj(), head.dataObj()));
             }
             default -> stats.opsSkipped++;
         }
@@ -304,8 +353,7 @@ public final class TransactionAssembler {
             stats.opsSkipped++;
             return;
         }
-        tx.add(new TxOp(undo, null, head.obj(), head.dataObj()));
-        stats.opsAdded++;
+        addOp(tx, new TxOp(undo, null, head.obj(), head.dataObj()));
     }
 
     /** 롤백 벡터에는 순번이 없어 undo 세그먼트 번호와 슬롯만으로 찾는다. */
@@ -331,7 +379,10 @@ public final class TransactionAssembler {
         if (tx == null) {
             return;
         }
+        long before = tx.memoryBytes();
         TxOp last = tx.lastOp();
+        memoryBytes += tx.memoryBytes() - before;
+        before = tx.memoryBytes();
         if (last == null) {
             stats.rollbackOnEmpty++;
             return;
@@ -340,8 +391,7 @@ public final class TransactionAssembler {
             mismatch(OpCodes.toString(row.opCode()), last, head);
             return;
         }
-        tx.removeLastOp();
-        stats.opsRolledBack++;
+        removeLastOp(tx, before);
     }
 
     private void rollbackSingle(ChangeVector undo) throws RedoFormatException {
@@ -356,7 +406,10 @@ public final class TransactionAssembler {
         if (tx == null) {
             return;
         }
+        long before = tx.memoryBytes();
         TxOp last = tx.lastOp();
+        memoryBytes += tx.memoryBytes() - before;
+        before = tx.memoryBytes();
         if (last == null) {
             stats.rollbackOnEmpty++;
             return;
@@ -367,8 +420,7 @@ public final class TransactionAssembler {
             mismatch("single", last, head);
             return;
         }
-        tx.removeLastOp();
-        stats.opsRolledBack++;
+        removeLastOp(tx, before);
     }
 
     /** 트랜잭션에 넣는 연산을 되돌릴 수 있는 행 연산인지. */

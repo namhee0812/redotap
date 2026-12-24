@@ -28,6 +28,7 @@ import io.redotap.dict.SysUser;
 import io.redotap.output.MessageBuilder.Message;
 import io.redotap.testutil.RedoFileBuilder;
 import java.io.ByteArrayOutputStream;
+import io.redotap.txn.TxSwap;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Path;
@@ -46,6 +47,9 @@ class RedoLogSourceTest {
 
     @TempDir
     Path dir;
+
+    /** NULL 이면 내리지 않는다. */
+    private TxSwap swap;
 
     private final Map<Long, List<Path>> files = new java.util.concurrent.ConcurrentHashMap<>();
     private final List<Long> loadedAt = new ArrayList<>();
@@ -146,7 +150,7 @@ class RedoLogSourceTest {
     /** want 개의 메시지를 받으면 멈춘다. 그만큼 오지 않으면 시간 제한으로 실패한다. */
     private void run(Checkpoint checkpoint, Resume from, int want) throws Exception {
         RedoLogSource source = new RedoLogSource(finder, dictionaries, checkpoint, List.of("APP"),
-                new PrintStream(logBytes, true), 20);
+                new PrintStream(logBytes, true), 20, swap);
         Thread runner = Thread.currentThread();
         Thread watchdog = new Thread(() -> {
             try {
@@ -204,6 +208,20 @@ class RedoLogSourceTest {
         assertTrue(logBytes.toString().contains("moving to sequence 11"));
         assertEquals(1, sequenceLookups);
         assertEquals(List.of(1000L), loadedAt);
+    }
+
+    @Test
+    void transactionsMovedToDiskAreSentTheSameAndLeaveNoFile() throws Exception {
+        twoLogs();
+        swap = new TxSwap(dir.resolve("swap"), 1);
+        run(checkpoint(), new Resume(1000, 0L), 9);
+        assertEquals(List.of("1012.0B", "1012.1R", "1012.2C", "2012.0B", "2012.1R", "2012.2C", "2022.0B", "2022.1R",
+                "2022.2C"), received);
+        assertEquals(3, swap.files());
+        assertTrue(logBytes.toString().contains("bytes had been written to"), logBytes.toString());
+        try (var left = java.nio.file.Files.list(dir.resolve("swap"))) {
+            assertEquals(0, left.count());
+        }
     }
 
     @Test
@@ -340,7 +358,7 @@ class RedoLogSourceTest {
         Checkpoint checkpoint = checkpoint();
         checkpoint.restart(new Checkpoint.Restart(11, 1012, DictionaryCodec.encode(dictionary(1012), 1012)));
         RedoLogSource source = new RedoLogSource(finder, dictionaries, checkpoint, List.of("APP"),
-                new PrintStream(logBytes, true), 20);
+                new PrintStream(logBytes, true), 20, null);
         RedoFormatException e = assertThrows(RedoFormatException.class,
                 () -> source.run(new Resume(1011, 0L), null));
         assertTrue(e.getMessage().contains("before the restart point"));
@@ -350,7 +368,7 @@ class RedoLogSourceTest {
     void positionBeforeTheFirstLogIsRefusedOnFirstStart() throws Exception {
         twoLogs();
         RedoLogSource source = new RedoLogSource(finder, dictionaries, checkpoint(), List.of("APP"),
-                new PrintStream(logBytes, true), 20);
+                new PrintStream(logBytes, true), 20, null);
         RedoFormatException e = assertThrows(RedoFormatException.class, () -> source.run(new Resume(999, 0L), null));
         assertTrue(e.getMessage().contains("is before sequence 10"));
     }
@@ -403,7 +421,7 @@ class RedoLogSourceTest {
         first.startBlock().add(lwnRecord(1020, 1, 1, 1, 2, 1020, begin(2, 3, 5)));
         write(first, "redo10", 10, 1000, 2000);
         RedoLogSource source = new RedoLogSource(finder, dictionaries, checkpoint(), List.of("APP"),
-                new PrintStream(logBytes, true), 20);
+                new PrintStream(logBytes, true), 20, null);
         RedoFormatException e = assertThrows(RedoFormatException.class, () -> source.run(new Resume(1000, 0L),
                 new MessageSource.Sink() {
                     @Override

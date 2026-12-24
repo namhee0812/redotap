@@ -21,6 +21,7 @@ import io.redotap.common.RedoFormatException;
 import io.redotap.common.Scn;
 import io.redotap.reader.RedoFile;
 import io.redotap.reader.RedoFileHeader;
+import io.redotap.txn.TxSwap;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -36,6 +37,8 @@ import java.util.function.Function;
 public final class Main {
 
     private static final String PASSWORD_ENV = ServeConfig.PASSWORD_ENV;
+    /** 내리는 기준을 설정하지 않았을 때 힙 상한을 이 값으로 나눠 쓴다. */
+    private static final int SWAP_DIVISOR = 2;
 
     private Main() {
     }
@@ -189,13 +192,16 @@ public final class Main {
                 }
             }
             // 실행 스크립트를 거치지 않고 띄우면 두 값이 다를 수 있다.
-            err.println("heap limit " + (Runtime.getRuntime().maxMemory() >> 20) + " MB, memory.max "
-                    + config.memoryMaxMb() + " MB");
+            long heap = Runtime.getRuntime().maxMemory();
+            long swapBytes = config.memorySwapMb() > 0 ? (long) config.memorySwapMb() << 20 : heap / SWAP_DIVISOR;
+            TxSwap swap = new TxSwap(config.swapPath(), swapBytes);
+            err.println("heap limit " + (heap >> 20) + " MB, memory.max " + config.memoryMaxMb()
+                    + " MB, transactions move to " + config.swapPath() + " above " + (swapBytes >> 20) + " MB");
             Checkpoint checkpoint = new Checkpoint(config.checkpointFile());
             MessageSource source = new RedoLogSource(
                     new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),
                     new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
-                    checkpoint, config.owners(), err, config.pollIntervalMillis());
+                    checkpoint, config.owners(), err, config.pollIntervalMillis(), swap);
             try (ServerSocket server = new ServerSocket(config.port())) {
                 new StreamServer(source, checkpoint, err).serve(server);
             }

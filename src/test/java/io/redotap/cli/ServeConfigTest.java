@@ -140,6 +140,19 @@ class ServeConfigTest {
     }
 
     @Test
+    void swapSettingsHaveDefaultsAndLimits() throws Exception {
+        Map<String, String> env = Map.of(ServeConfig.PASSWORD_ENV, "pw");
+        ServeConfig defaults = load(write(BASE, "rw-------"), env);
+        assertEquals(0, defaults.memorySwapMb());
+        assertEquals(dir.toAbsolutePath().resolve("work/swap"), defaults.swapPath());
+        ServeConfig set = load(write(BASE + "memory.max=1G\nmemory.swap=256M\nswap.path=/var/tmp/rt\n", "rw-------"), env);
+        assertEquals(256, set.memorySwapMb());
+        assertEquals(Path.of("/var/tmp/rt"), set.swapPath());
+        assertTrue(failure(BASE + "memory.max=256M\nmemory.swap=512M\n", "rw-------", env).contains("out of range"));
+        assertTrue(failure(BASE + "memory.swap=8M\n", "rw-------", env).contains("out of range"));
+    }
+
+    @Test
     void pollIntervalMustBeANumberInRange() throws IOException {
         Map<String, String> env = Map.of(ServeConfig.PASSWORD_ENV, "pw");
         assertTrue(failure(BASE + "poll.interval.ms=abc\n", "rw-------", env).contains("not a number"));

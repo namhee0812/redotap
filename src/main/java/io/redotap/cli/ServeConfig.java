@@ -24,20 +24,25 @@ import java.util.function.Function;
  * @param owners 내보낼 테이블의 소유자
  * @param pollIntervalMillis 로그 끝에서 새 redo 를 다시 확인하기까지 쉬는 시간
  * @param memoryMaxMb 힙의 상한(MB). 실행 스크립트가 이 값으로 JVM 을 띄운다
+ * @param memorySwapMb 열린 트랜잭션이 메모리에서 이만큼(MB)을 넘으면 디스크로 내린다. 0 이면 힙 상한에서 정한다
+ * @param swapPath 내린 연산을 두는 디렉토리
  */
 public record ServeConfig(int port, Path checkpointFile, String dbUrl, String dbUser, String dbPassword,
-        List<String> owners, long pollIntervalMillis, int memoryMaxMb) {
+        List<String> owners, long pollIntervalMillis, int memoryMaxMb, int memorySwapMb,
+        Path swapPath) {
 
     public static final long DEFAULT_POLL_INTERVAL_MILLIS = 50;
     public static final int DEFAULT_MEMORY_MAX_MB = 512;
+    public static final String DEFAULT_SWAP_PATH = "work/swap";
     private static final int MIN_MEMORY_MB = 128;
+    private static final int MIN_SWAP_MB = 16;
     private static final int MAX_MEMORY_MB = 1_048_576;
     private static final Pattern MEMORY = Pattern.compile("(\\d+)\\s*(|M|MB|G|GB)", Pattern.CASE_INSENSITIVE);
 
     public static final String PASSWORD_ENV = "REDOTAP_DB_PASSWORD";
 
     private static final Set<String> KEYS = Set.of("port", "checkpoint.file", "db.url", "db.user",
-            "db.password", "owners", "poll.interval.ms", "memory.max");
+            "db.password", "owners", "poll.interval.ms", "memory.max", "memory.swap", "swap.path");
 
     /** 설정이 잘못됐을 때. 메시지는 그대로 사용자에게 보여 준다. */
     public static final class InvalidConfigException extends Exception {
@@ -92,8 +97,14 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
         int memory = DEFAULT_MEMORY_MAX_MB;
         String memoryText = p.getProperty("memory.max", "").trim();
         if (!memoryText.isEmpty()) {
-            memory = megabytes(memoryText, file);
+            memory = megabytes("memory.max", memoryText, file, MIN_MEMORY_MB, MAX_MEMORY_MB);
         }
+        int swapMb = 0;
+        String swapText = p.getProperty("memory.swap", "").trim();
+        if (!swapText.isEmpty()) {
+            swapMb = megabytes("memory.swap", swapText, file, MIN_SWAP_MB, memory);
+        }
+        Path swapPath = base.resolve(p.getProperty("swap.path", DEFAULT_SWAP_PATH).trim());
         String password = env.apply(PASSWORD_ENV);
         if (password == null || password.isEmpty()) {
             password = p.getProperty("db.password", "").trim();
@@ -103,14 +114,14 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
             checkPrivate(file);
         }
         return new ServeConfig(port, base.resolve(required(p, file, "checkpoint.file")), required(p, file, "db.url"),
-                required(p, file, "db.user"), password, owners, poll, memory);
+                required(p, file, "db.user"), password, owners, poll, memory, swapMb, swapPath);
     }
 
     /** "512", "512M", "512MB", "2G", "2GB" 를 MB 로 바꾼다. 단위가 없으면 MB 다. 대소문자는 가리지 않는다. */
-    private static int megabytes(String text, Path file) throws InvalidConfigException {
+    private static int megabytes(String key, String text, Path file, int min, int max) throws InvalidConfigException {
         Matcher m = MEMORY.matcher(text);
         if (!m.matches()) {
-            throw new InvalidConfigException("memory.max in " + file + " is not a size like 512M or 2G: " + text);
+            throw new InvalidConfigException(key + " in " + file + " is not a size like 512M or 2G: " + text);
         }
         long value;
         try {
@@ -123,9 +134,8 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
             value = MAX_MEMORY_MB + 1;
         }
         long mb = gigabytes ? value * 1024 : value;
-        if (mb < MIN_MEMORY_MB || mb > MAX_MEMORY_MB) {
-            throw new InvalidConfigException("memory.max in " + file + " is out of range (" + MIN_MEMORY_MB + "M to "
-                    + MAX_MEMORY_MB / 1024 + "G): " + text);
+        if (mb < min || mb > max) {
+            throw new InvalidConfigException(key + " in " + file + " is out of range (" + min + "M to " + max + "M): " + text);
         }
         return (int) mb;
     }

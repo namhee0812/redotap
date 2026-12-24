@@ -18,7 +18,9 @@ import io.redotap.reader.RedoFile;
 import io.redotap.reader.RedoFileHeader;
 import io.redotap.txn.Transaction;
 import io.redotap.txn.TransactionAssembler;
+import io.redotap.txn.TxSwap;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.io.PrintStream;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
@@ -41,12 +43,15 @@ public final class RedoLogSource implements MessageSource {
     private final Checkpoint checkpoint;
     private final DictionarySource dictionaries;
     private final List<String> owners;
+    /** NULL 이면 큰 트랜잭션도 메모리에만 둔다. */
+    private final TxSwap swap;
     private final PrintStream log;
     private final long pollMillis;
 
     /** pollMillis 는 로그 끝에서 새 redo 를 다시 확인하기까지 쉬는 시간이다. */
     public RedoLogSource(LogFinder finder, DictionarySource dictionaries, Checkpoint checkpoint, List<String> owners,
-            PrintStream log, long pollMillis) {
+            PrintStream log, long pollMillis, TxSwap swap) {
+        this.swap = swap;
         this.finder = finder;
         this.dictionaries = dictionaries;
         this.checkpoint = checkpoint;
@@ -99,8 +104,11 @@ public final class RedoLogSource implements MessageSource {
             assembler = new TransactionAssembler(header.majorVersion(), tx -> {
                 if (!tx.rolledBack()) {
                     committed.add(tx);
+                } else if (tx.swapWritten() > 0) {
+                    log.println("transaction " + tx.xid() + " was rolled back, " + tx.swapWritten()
+                            + " bytes had been written to " + swap.dir());
                 }
-            });
+            }, swap);
         }
 
         /**
@@ -127,6 +135,22 @@ public final class RedoLogSource implements MessageSource {
 
     @Override
     public void run(Resume from, Sink sink) throws IOException, RedoFormatException, SQLException, InterruptedException {
+        // 내려 둔 파일은 이어 쓰지 않는다. 읽기를 시작할 때마다 redo 에서 다시 만든다.
+        if (swap != null) {
+            swap.clear();
+        }
+        try {
+            read(from, sink);
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        } finally {
+            if (swap != null) {
+                swap.clear();
+            }
+        }
+    }
+
+    private void read(Resume from, Sink sink) throws IOException, RedoFormatException, SQLException, InterruptedException {
         Checkpoint.Restart saved = checkpoint.restart();
         long sequence = saved != null ? saved.sequence() : finder.sequenceOf(from.scn());
         // 맨 처음에는 지금 열려 있는 트랜잭션이 시작한 로그부터 읽는다. 그래야 그 트랜잭션이 통째로 잡힌다.
@@ -279,13 +303,21 @@ public final class RedoLogSource implements MessageSource {
             reading.assembler.add(record);
             for (Transaction tx : reading.committed) {
                 reading.offerPoint(tx, sink);
-                if (skips(reading, tx, from)) {
-                    // 보내지 않아도 사전 변경은 반영해야 한다.
-                    reading.rows.process(tx, row -> { });
-                    continue;
-                }
-                if (reading.builder.send(tx, to -> reading.rows.process(tx, to), time, sink::send) > 0) {
-                    reading.sentScn = tx.commitScn();
+                try {
+                    if (skips(reading, tx, from)) {
+                        // 보내지 않아도 사전 변경은 반영해야 한다.
+                        reading.rows.process(tx, row -> { });
+                        continue;
+                    }
+                    if (reading.builder.send(tx, to -> reading.rows.process(tx, to), time, sink::send) > 0) {
+                        reading.sentScn = tx.commitScn();
+                    }
+                } finally {
+                    if (tx.swapWritten() > 0) {
+                        log.println("transaction " + tx.xid() + " was committed with " + tx.opCount() + " operations, "
+                                + tx.swapWritten() + " bytes had been written to " + swap.dir());
+                    }
+                    tx.discard();
                 }
             }
             reading.committed.clear();

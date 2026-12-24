@@ -27,6 +27,17 @@ public final class ChangeVector {
         this.fieldLengths = fieldLengths;
     }
 
+    /** 저장해 둔 값으로 다시 만든다. 검사하지 않는다. */
+    static ChangeVector restored(RedoRecord record, int offset, int length, int headerSize, int[] fieldOffsets,
+            int[] fieldLengths) {
+        return new ChangeVector(record, offset, length, headerSize, fieldOffsets, fieldLengths);
+    }
+
+    /** 벡터 헤더의 길이. */
+    int headerSize() {
+        return headerSize;
+    }
+
     /**
      * 레코드의 변경 벡터를 전부 잘라낸다. 유효하지 않은 레코드는 빈 목록이다.
      *
