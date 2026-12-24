@@ -117,11 +117,26 @@ class ServeConfigTest {
     }
 
     @Test
-    void memoryMaxMustBeANumberInRange() throws Exception {
+    void memoryMaxTakesMegabytesOrGigabytes() throws Exception {
         Map<String, String> env = Map.of(ServeConfig.PASSWORD_ENV, "pw");
-        assertEquals(2048, load(write(BASE + "memory.max.mb=2048\n", "rw-------"), env).memoryMaxMb());
-        assertTrue(failure(BASE + "memory.max.mb=512m\n", "rw-------", env).contains("not a number"));
-        assertTrue(failure(BASE + "memory.max.mb=64\n", "rw-------", env).contains("out of range"));
+        Map<String, Integer> cases = Map.of("128", 128, "128M", 128, "128MB", 128, "128mb", 128, "1G", 1024, "1GB", 1024,
+                "2g", 2048, "300 M", 300);
+        for (Map.Entry<String, Integer> c : cases.entrySet()) {
+            assertEquals(c.getValue(), load(write(BASE + "memory.max=" + c.getKey() + "\n", "rw-------"), env).memoryMaxMb(),
+                    c.getKey());
+        }
+    }
+
+    @Test
+    void memoryMaxRejectsOtherShapesAndSizesOutOfRange() throws IOException {
+        Map<String, String> env = Map.of(ServeConfig.PASSWORD_ENV, "pw");
+        for (String bad : List.of("abc", "128K", "1.5G", "-1G", "128MBB")) {
+            assertTrue(failure(BASE + "memory.max=" + bad + "\n", "rw-------", env).contains("not a size"), bad);
+        }
+        for (String bad : List.of("64M", "0", "2000000M", "99999999999999999999G")) {
+            assertTrue(failure(BASE + "memory.max=" + bad + "\n", "rw-------", env).contains("out of range"), bad);
+        }
+        assertTrue(failure(BASE + "memory.max.mb=512\n", "rw-------", env).contains("unknown key"));
     }
 
     @Test

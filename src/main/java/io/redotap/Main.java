@@ -189,8 +189,8 @@ public final class Main {
                 }
             }
             // 실행 스크립트를 거치지 않고 띄우면 두 값이 다를 수 있다.
-            err.println("heap limit " + (Runtime.getRuntime().maxMemory() >> 20) + " MB, memory.max.mb "
-                    + config.memoryMaxMb());
+            err.println("heap limit " + (Runtime.getRuntime().maxMemory() >> 20) + " MB, memory.max "
+                    + config.memoryMaxMb() + " MB");
             Checkpoint checkpoint = new Checkpoint(config.checkpointFile());
             MessageSource source = new RedoLogSource(
                     new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),

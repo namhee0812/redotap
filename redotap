@@ -30,11 +30,18 @@ JAR=$HOME_DIR/redotap.jar
 [ -f "$JAR" ] || JAR=$(ls "$HOME_DIR"/target/redotap-*.jar 2>/dev/null | grep -v original | head -1)
 [ -n "$JAR" ] && [ -f "$JAR" ] || fail "redotap.jar not found in $HOME_DIR (build with ./mvnw package)"
 
-# 설정의 memory.max.mb 를 힙 상한으로 넘긴다. 없으면 512. 값이 잘못됐으면 서버가 설정 오류로 끝낸다.
+# 설정의 memory.max 를 힙 상한으로 넘긴다 (512, 512M, 512MB, 2G, 2GB). 없으면 512M.
+# 값이 잘못됐으면 512M 으로 띄우고, 서버가 설정 오류로 끝낸다.
 heap_option() {
-  local mb
-  mb=$(sed -n 's/^[[:space:]]*memory\.max\.mb[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$CONF" 2>/dev/null | tail -1)
-  echo "-Xmx${mb:-512}m"
+  local raw num
+  raw=$(sed -n 's/^[[:space:]]*memory\.max[[:space:]]*=[[:space:]]*\(.*\)$/\1/p' "$CONF" 2>/dev/null | tail -1 | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+  num=${raw%%[!0-9]*}
+  case "$raw" in
+    '' ) echo "-Xmx512m";;
+    "$num"|"${num}M"|"${num}MB") [ -n "$num" ] && echo "-Xmx${num}m" || echo "-Xmx512m";;
+    "${num}G"|"${num}GB") [ -n "$num" ] && echo "-Xmx${num}g" || echo "-Xmx512m";;
+    *) echo "-Xmx512m";;
+  esac
 }
 
 # pid 파일의 프로세스가 이 jar 로 뜬 것일 때만 떠 있다고 본다.

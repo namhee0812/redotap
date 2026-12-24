@@ -9,6 +9,9 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.regex.Pattern;
+import java.util.regex.Matcher;
+import java.util.Locale;
 import java.util.Properties;
 import java.util.Set;
 import java.util.function.Function;
@@ -27,11 +30,14 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
 
     public static final long DEFAULT_POLL_INTERVAL_MILLIS = 50;
     public static final int DEFAULT_MEMORY_MAX_MB = 512;
+    private static final int MIN_MEMORY_MB = 128;
+    private static final int MAX_MEMORY_MB = 1_048_576;
+    private static final Pattern MEMORY = Pattern.compile("(\\d+)\\s*(|M|MB|G|GB)", Pattern.CASE_INSENSITIVE);
 
     public static final String PASSWORD_ENV = "REDOTAP_DB_PASSWORD";
 
     private static final Set<String> KEYS = Set.of("port", "checkpoint.file", "db.url", "db.user",
-            "db.password", "owners", "poll.interval.ms", "memory.max.mb");
+            "db.password", "owners", "poll.interval.ms", "memory.max");
 
     /** 설정이 잘못됐을 때. 메시지는 그대로 사용자에게 보여 준다. */
     public static final class InvalidConfigException extends Exception {
@@ -84,16 +90,9 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
             }
         }
         int memory = DEFAULT_MEMORY_MAX_MB;
-        String memoryText = p.getProperty("memory.max.mb", "").trim();
+        String memoryText = p.getProperty("memory.max", "").trim();
         if (!memoryText.isEmpty()) {
-            try {
-                memory = Integer.parseInt(memoryText);
-            } catch (NumberFormatException e) {
-                throw new InvalidConfigException("memory.max.mb in " + file + " is not a number");
-            }
-            if (memory < 128 || memory > 1_048_576) {
-                throw new InvalidConfigException("memory.max.mb in " + file + " is out of range: " + memory);
-            }
+            memory = megabytes(memoryText, file);
         }
         String password = env.apply(PASSWORD_ENV);
         if (password == null || password.isEmpty()) {
@@ -105,6 +104,30 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
         }
         return new ServeConfig(port, base.resolve(required(p, file, "checkpoint.file")), required(p, file, "db.url"),
                 required(p, file, "db.user"), password, owners, poll, memory);
+    }
+
+    /** "512", "512M", "512MB", "2G", "2GB" 를 MB 로 바꾼다. 단위가 없으면 MB 다. 대소문자는 가리지 않는다. */
+    private static int megabytes(String text, Path file) throws InvalidConfigException {
+        Matcher m = MEMORY.matcher(text);
+        if (!m.matches()) {
+            throw new InvalidConfigException("memory.max in " + file + " is not a size like 512M or 2G: " + text);
+        }
+        long value;
+        try {
+            value = Long.parseLong(m.group(1));
+        } catch (NumberFormatException e) {
+            value = Long.MAX_VALUE;
+        }
+        boolean gigabytes = m.group(2).toUpperCase(Locale.ROOT).startsWith("G");
+        if (value > MAX_MEMORY_MB) {
+            value = MAX_MEMORY_MB + 1;
+        }
+        long mb = gigabytes ? value * 1024 : value;
+        if (mb < MIN_MEMORY_MB || mb > MAX_MEMORY_MB) {
+            throw new InvalidConfigException("memory.max in " + file + " is out of range (" + MIN_MEMORY_MB + "M to "
+                    + MAX_MEMORY_MB / 1024 + "G): " + text);
+        }
+        return (int) mb;
     }
 
     private static String required(Properties p, Path file, String key) throws InvalidConfigException {
