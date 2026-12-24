@@ -5,6 +5,7 @@ import io.redotap.dict.DictionaryLoader;
 import io.redotap.dict.SysDictionary;
 import io.redotap.output.EventJson;
 import io.redotap.output.MessageBuilder;
+import io.redotap.output.TableFilter;
 import io.redotap.output.RowPipeline;
 import io.redotap.output.ValueDecoder;
 import io.redotap.parser.RedoRecord;
@@ -29,30 +30,33 @@ public final class EventsCommand {
 
     private final SysDictionary dict;
     private final List<String> owners;
+    private final TableFilter filter;
     private final RowPipeline rows;
     private final ValueDecoder decoder;
     private long transactions;
     private long messages;
 
-    private EventsCommand(SysDictionary dict, List<String> owners, ValueDecoder decoder) {
+    private EventsCommand(SysDictionary dict, TableFilter filter, ValueDecoder decoder) {
+        this.filter = filter;
+        List<String> owners = List.copyOf(filter.owners());
         this.dict = dict;
         this.owners = owners;
-        this.rows = new RowPipeline(dict, decoder.databaseCharset(), owners);
+        this.rows = new RowPipeline(dict, decoder.databaseCharset(), filter);
         this.decoder = decoder;
     }
 
     /** DB 에서 사전과 문자셋을 읽고 접속을 닫는다. scn 이 NULL 이면 현재 SCN 으로 읽는다. */
-    public static EventsCommand load(String url, String user, String password, List<String> owners, Long scn)
+    public static EventsCommand load(String url, String user, String password, TableFilter filter, Long scn)
             throws SQLException, RedoFormatException {
         SysDictionary dict;
         DictionaryLoader.DbCharsets charsets;
         try (Connection conn = DriverManager.getConnection(url, user, password)) {
             long at = scn != null ? scn : DictionaryLoader.currentScn(conn);
-            dict = DictionaryLoader.load(conn, at, owners);
+            dict = DictionaryLoader.load(conn, at, filter.owners());
             DictionaryLoader.loadSystemTables(conn, dict);
             charsets = DictionaryLoader.charsets(conn);
         }
-        return new EventsCommand(dict, owners, new ValueDecoder(charsets.database(), charsets.national()));
+        return new EventsCommand(dict, filter, new ValueDecoder(charsets.database(), charsets.national()));
     }
 
     static long timeNanos(long raw) {
@@ -68,7 +72,7 @@ public final class EventsCommand {
                 committed.add(tx);
             }
         });
-        MessageBuilder builder = new MessageBuilder(json, owners);
+        MessageBuilder builder = new MessageBuilder(json, filter);
         LwnPass.Sink sink = lwn -> {
             long time = timeNanos(lwn.timestamp());
             for (RedoRecord record : lwn.records()) {

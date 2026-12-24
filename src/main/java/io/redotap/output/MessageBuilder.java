@@ -8,7 +8,6 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
-import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -22,14 +21,19 @@ public final class MessageBuilder {
     }
 
     private final EventJson json;
-    private final Set<String> owners;
+    private final TableFilter filter;
     private long scn = -1;
     private long nextIdx;
 
     /** owners 는 대상 소유자. 그 소유자의 객체에 대한 DDL 만 보낸다. */
     public MessageBuilder(EventJson json, Collection<String> owners) {
+        this(json, TableFilter.ofOwners(owners));
+    }
+
+    /** filter 가 고른 테이블에 대한 DDL 만 보낸다. */
+    public MessageBuilder(EventJson json, TableFilter filter) {
         this.json = json;
-        this.owners = Set.copyOf(owners);
+        this.filter = filter;
     }
 
     /** 한 트랜잭션의 행 변경을 하나씩 넘겨 주는 쪽. 사전 테이블의 행이 섞여 있어도 된다. */
@@ -105,7 +109,7 @@ public final class MessageBuilder {
 
     private List<TxDdl> ddls(Transaction tx) {
         List<TxDdl> ddls = new ArrayList<>(tx.ddls());
-        ddls.removeIf(ddl -> !owners.contains(json.text(ddl.owner())));
+        ddls.removeIf(ddl -> !filter.wants(json.text(ddl.owner()), json.text(ddl.name())));
         return ddls;
     }
 

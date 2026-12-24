@@ -1,13 +1,16 @@
 package io.redotap.output;
 
 import io.redotap.common.RedoFormatException;
+import io.redotap.dict.DictionaryLoader;
 import io.redotap.dict.SysDictionary;
 import io.redotap.dict.TableMap;
 import io.redotap.txn.Transaction;
 import java.nio.charset.Charset;
 import java.util.Collection;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -17,19 +20,27 @@ import java.util.function.Consumer;
 public final class RowPipeline {
 
     private final SysDictionary dict;
+    private final TableFilter filter;
     private final RowAssembler rows;
     private final DictionaryTracker tracker;
     private long rebuilds;
 
     /** charset 은 DB 문자셋, owners 는 대상 소유자. */
     public RowPipeline(SysDictionary dict, Charset charset, Collection<String> owners) {
-        this.dict = dict;
-        this.rows = new RowAssembler(tables());
-        this.tracker = new DictionaryTracker(dict, charset, owners);
+        this(dict, charset, TableFilter.ofOwners(owners));
     }
 
+    /** filter 가 고르지 않은 테이블의 연산은 행으로 만들지 않는다. */
+    public RowPipeline(SysDictionary dict, Charset charset, TableFilter filter) {
+        this.dict = dict;
+        this.filter = filter;
+        this.rows = new RowAssembler(tables());
+        this.tracker = new DictionaryTracker(dict, charset, filter.owners());
+    }
+
+    /** 사전 테이블은 사전을 따라가는 데 필요해 늘 넣는다. */
     private TableMap tables() {
-        return TableMap.build(dict, (owner, name) -> true);
+        return TableMap.build(dict, (owner, name) -> owner.equals(DictionaryLoader.SYSTEM_OWNER) || filter.wants(owner, name));
     }
 
     /** 사전 테이블의 행도 들어 있다. 내보낼 때는 걸러야 한다. */
@@ -66,6 +77,15 @@ public final class RowPipeline {
     /** 내보낼 행 변경의 수. 사전 테이블의 행은 세지 않는다. 사전도 통계도 건드리지 않는다. */
     public long countOutput(Transaction tx) throws RedoFormatException {
         return rows.count(tx, row -> !DictionaryTracker.isSystemTable(row.table()));
+    }
+
+    /** 지정한 테이블 중 지금의 사전에 없는 것. */
+    public List<String> missingTables() {
+        Set<String> known = new HashSet<>();
+        TableMap.build(dict, filter::wants).tables().forEach(t -> known.add(t.owner() + "." + t.name()));
+        List<String> missing = new ArrayList<>(filter.tables());
+        missing.removeAll(known);
+        return missing;
     }
 
     public RowStats stats() {

@@ -21,14 +21,15 @@ import java.util.function.Function;
  *
  * @param port 받는 쪽이 접속하는 포트
  * @param checkpointFile 확인받은 위치를 적는 파일
- * @param owners 내보낼 테이블의 소유자
+ * @param owners 내보낼 테이블의 소유자. tables 에 나온 소유자도 들어 있다
+ * @param tables 내보낼 테이블("소유자.테이블"). 비어 있으면 소유자의 테이블 전부
  * @param pollIntervalMillis 로그 끝에서 새 redo 를 다시 확인하기까지 쉬는 시간
  * @param memoryMaxMb 힙의 상한(MB). 실행 스크립트가 이 값으로 JVM 을 띄운다
  * @param memorySwapMb 열린 트랜잭션이 메모리에서 이만큼(MB)을 넘으면 디스크로 내린다. 0 이면 힙 상한에서 정한다
  * @param swapPath 내린 연산을 두는 디렉토리
  */
 public record ServeConfig(int port, Path checkpointFile, String dbUrl, String dbUser, String dbPassword,
-        List<String> owners, long pollIntervalMillis, int memoryMaxMb, int memorySwapMb,
+        List<String> owners, List<String> tables, long pollIntervalMillis, int memoryMaxMb, int memorySwapMb,
         Path swapPath) {
 
     public static final long DEFAULT_POLL_INTERVAL_MILLIS = 50;
@@ -42,7 +43,7 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
     public static final String PASSWORD_ENV = "REDOTAP_DB_PASSWORD";
 
     private static final Set<String> KEYS = Set.of("port", "checkpoint.file", "db.url", "db.user",
-            "db.password", "owners", "poll.interval.ms", "memory.max", "memory.swap", "swap.path");
+            "db.password", "owners", "tables", "poll.interval.ms", "memory.max", "memory.swap", "swap.path");
 
     /** 설정이 잘못됐을 때. 메시지는 그대로 사용자에게 보여 준다. */
     public static final class InvalidConfigException extends Exception {
@@ -77,10 +78,19 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
         if (port < 1 || port > 65535) {
             throw new InvalidConfigException("port in " + file + " is out of range: " + port);
         }
-        List<String> owners = new ArrayList<>(new LinkedHashSet<>(List.of(required(p, file, "owners").split("\\s*,\\s*"))));
-        owners.removeIf(String::isEmpty);
+        List<String> tables = list(p, "tables");
+        List<String> owners = list(p, "owners");
+        for (String table : tables) {
+            int dot = table.indexOf('.');
+            if (dot <= 0 || dot == table.length() - 1 || table.indexOf('.', dot + 1) >= 0) {
+                throw new InvalidConfigException("tables in " + file + " has an entry that is not OWNER.TABLE: " + table);
+            }
+            if (!owners.contains(table.substring(0, dot))) {
+                owners.add(table.substring(0, dot));
+            }
+        }
         if (owners.isEmpty()) {
-            throw new InvalidConfigException("owners in " + file + " is empty");
+            throw new InvalidConfigException("no owners and no tables in " + file);
         }
         long poll = DEFAULT_POLL_INTERVAL_MILLIS;
         String pollText = p.getProperty("poll.interval.ms", "").trim();
@@ -114,7 +124,7 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
             checkPrivate(file);
         }
         return new ServeConfig(port, base.resolve(required(p, file, "checkpoint.file")), required(p, file, "db.url"),
-                required(p, file, "db.user"), password, owners, poll, memory, swapMb, swapPath);
+                required(p, file, "db.user"), password, owners, tables, poll, memory, swapMb, swapPath);
     }
 
     /** "512", "512M", "512MB", "2G", "2GB" 를 MB 로 바꾼다. 단위가 없으면 MB 다. 대소문자는 가리지 않는다. */
@@ -138,6 +148,13 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
             throw new InvalidConfigException(key + " in " + file + " is out of range (" + min + "M to " + max + "M): " + text);
         }
         return (int) mb;
+    }
+
+    /** 쉼표로 나눈 값들. 키가 없으면 빈 목록이다. 겹친 값은 한 번만 둔다. */
+    private static List<String> list(Properties p, String key) {
+        List<String> values = new ArrayList<>(new LinkedHashSet<>(List.of(p.getProperty(key, "").trim().split("\\s*,\\s*"))));
+        values.removeIf(String::isEmpty);
+        return values;
     }
 
     private static String required(Properties p, Path file, String key) throws InvalidConfigException {

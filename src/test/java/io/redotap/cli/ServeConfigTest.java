@@ -109,10 +109,26 @@ class ServeConfigTest {
     @Test
     void missingOrEmptyRequiredKeyFails() throws IOException {
         Map<String, String> env = Map.of(ServeConfig.PASSWORD_ENV, "pw");
-        for (String key : List.of("port", "db.url", "db.user", "owners", "checkpoint.file")) {
+        for (String key : List.of("port", "db.url", "db.user", "checkpoint.file")) {
             String without = BASE.lines().filter(l -> !l.startsWith(key + "=")).reduce("", (a, b) -> a + b + "\n");
             assertTrue(failure(without, "rw-------", env).contains("missing " + key), key);
             assertTrue(failure(without + key + "=  \n", "rw-------", env).contains("missing " + key), key);
+        }
+    }
+
+    @Test
+    void tablesNarrowTheOwnersAndMayReplaceThem() throws Exception {
+        Map<String, String> env = Map.of(ServeConfig.PASSWORD_ENV, "pw");
+        assertEquals(List.of(), load(write(BASE, "rw-------"), env).tables());
+        ServeConfig both = load(write(BASE + "tables=APP.A , HR.B,APP.A\n", "rw-------"), env);
+        assertEquals(List.of("APP.A", "HR.B"), both.tables());
+        assertEquals(List.of("APP", "HR"), both.owners());
+        String withoutOwners = BASE.replace("owners=APP\n", "");
+        ServeConfig only = load(write(withoutOwners + "tables=HR.B\n", "rw-------"), env);
+        assertEquals(List.of("HR"), only.owners());
+        assertTrue(failure(withoutOwners, "rw-------", env).contains("no owners and no tables"));
+        for (String bad : List.of("A", "APP.", ".A", "APP.A.B")) {
+            assertTrue(failure(BASE + "tables=" + bad + "\n", "rw-------", env).contains("not OWNER.TABLE"), bad);
         }
     }
 

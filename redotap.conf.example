@@ -11,8 +11,11 @@ db.user=cdc
 # 비우면 환경 변수 REDOTAP_DB_PASSWORD 에서 받는다. 환경 변수가 있으면 그쪽이 우선이다.
 db.password=
 
-# 내보낼 테이블의 소유자. 여럿이면 쉼표로 나눈다.
+# 내보낼 테이블의 소유자. 여럿이면 쉼표로 나눈다. tables 가 없으면 소유자의 테이블 전부를 보낸다.
 owners=DBZTEST
+
+# 내보낼 테이블. 있으면 이 테이블들만 보낸다. 커넥터의 table.include.list 와 같은 목록을 적는다.
+#tables=DBZTEST.ORDERS,DBZTEST.ORDER_ITEMS
 
 # 로그 끝까지 읽은 뒤 새 redo 를 다시 확인하기까지 쉬는 시간(ms). 없으면 50.
 #poll.interval.ms=50

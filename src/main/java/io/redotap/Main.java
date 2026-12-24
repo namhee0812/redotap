@@ -19,6 +19,7 @@ import io.redotap.cli.ServeConfig;
 import io.redotap.cli.TxnsCommand;
 import io.redotap.common.RedoFormatException;
 import io.redotap.common.Scn;
+import io.redotap.output.TableFilter;
 import io.redotap.reader.RedoFile;
 import io.redotap.reader.RedoFileHeader;
 import io.redotap.txn.TxSwap;
@@ -117,14 +118,17 @@ public final class Main {
         err.println("                                    print the dictionary (password from " + PASSWORD_ENV + ")");
         err.println("       redotap rows <redo file> <jdbc url> <db user> <owner>[,<owner>...] [scn]");
         err.println("                                    print committed row changes (password from " + PASSWORD_ENV + ")");
-        err.println("       redotap events <redo file> <jdbc url> <db user> <owner>[,<owner>...] [scn]");
+        err.println("       redotap events <redo file> <jdbc url> <db user> <owner|owner.table>[,...] [scn]");
         err.println("                                    print committed transactions as stream messages");
         err.println("       redotap serve <config file>  serve stream messages as the config file says");
         return Outcome.EXIT_USAGE;
     }
 
     /** DB 를 읽는 명령의 접속 인자. */
-    private record DbArgs(String url, String user, String password, List<String> owners, Long scn) {
+    private record DbArgs(String url, String user, String password, List<String> owners, List<String> tables, Long scn) {
+        TableFilter filter() {
+            return new TableFilter(owners, tables);
+        }
     }
 
     /**
@@ -136,8 +140,19 @@ public final class Main {
             usage(err);
             return null;
         }
-        List<String> owners = new ArrayList<>(new LinkedHashSet<>(List.of(args[from + 2].split(","))));
-        owners.removeIf(String::isEmpty);
+        // 점이 든 항목은 "소유자.테이블" 이다. 하나라도 있으면 그 테이블들만 고른다.
+        List<String> owners = new ArrayList<>();
+        List<String> tables = new ArrayList<>();
+        for (String item : new LinkedHashSet<>(List.of(args[from + 2].split(",")))) {
+            int dot = item.indexOf('.');
+            String owner = dot < 0 ? item : item.substring(0, dot);
+            if (dot >= 0) {
+                tables.add(item);
+            }
+            if (!owner.isEmpty() && !owners.contains(owner)) {
+                owners.add(owner);
+            }
+        }
         if (owners.isEmpty()) {
             usage(err);
             return null;
@@ -156,7 +171,7 @@ public final class Main {
             err.println("error: " + PASSWORD_ENV + " is not set");
             return null;
         }
-        return new DbArgs(args[from], args[from + 1], password, owners, scn);
+        return new DbArgs(args[from], args[from + 1], password, owners, tables, scn);
     }
 
     private static int runDict(String[] args, PrintStream out, PrintStream err, Function<String, String> env) {
@@ -201,7 +216,7 @@ public final class Main {
             MessageSource source = new RedoLogSource(
                     new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),
                     new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
-                    checkpoint, config.owners(), err, config.pollIntervalMillis(), swap);
+                    checkpoint, new TableFilter(config.owners(), config.tables()), err, config.pollIntervalMillis(), swap);
             try (ServerSocket server = new ServerSocket(config.port())) {
                 new StreamServer(source, checkpoint, err).serve(server);
             }
@@ -222,7 +237,7 @@ public final class Main {
         PrintStream utfErr = new PrintStream(err, true, StandardCharsets.UTF_8);
         try {
             if (args[0].equals("events")) {
-                EventsCommand events = EventsCommand.load(db.url(), db.user(), db.password(), db.owners(), db.scn());
+                EventsCommand events = EventsCommand.load(db.url(), db.user(), db.password(), db.filter(), db.scn());
                 return withRedoFile(args[1], utfOut, utfErr, file -> events.run(file, args[1], utfOut, utfErr));
             }
             RowsCommand command = RowsCommand.load(db.url(), db.user(), db.password(), db.owners(), db.scn());

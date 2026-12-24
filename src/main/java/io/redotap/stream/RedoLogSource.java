@@ -8,6 +8,7 @@ import io.redotap.dict.SysDictionary;
 import io.redotap.output.EventJson;
 import io.redotap.output.MessageBuilder;
 import io.redotap.output.RowPipeline;
+import io.redotap.output.TableFilter;
 import io.redotap.output.ValueDecoder;
 import io.redotap.parser.Lwn;
 import io.redotap.parser.LwnReader;
@@ -42,20 +43,20 @@ public final class RedoLogSource implements MessageSource {
     private final LogFinder finder;
     private final Checkpoint checkpoint;
     private final DictionarySource dictionaries;
-    private final List<String> owners;
+    private final TableFilter filter;
     /** NULL 이면 큰 트랜잭션도 메모리에만 둔다. */
     private final TxSwap swap;
     private final PrintStream log;
     private final long pollMillis;
 
     /** pollMillis 는 로그 끝에서 새 redo 를 다시 확인하기까지 쉬는 시간이다. */
-    public RedoLogSource(LogFinder finder, DictionarySource dictionaries, Checkpoint checkpoint, List<String> owners,
+    public RedoLogSource(LogFinder finder, DictionarySource dictionaries, Checkpoint checkpoint, TableFilter filter,
             PrintStream log, long pollMillis, TxSwap swap) {
         this.swap = swap;
         this.finder = finder;
         this.dictionaries = dictionaries;
         this.checkpoint = checkpoint;
-        this.owners = owners;
+        this.filter = filter;
         this.log = log;
         this.pollMillis = pollMillis;
     }
@@ -99,8 +100,11 @@ public final class RedoLogSource implements MessageSource {
             DictionaryLoader.DbCharsets charsets = dictionaries.charsets();
             pointSequence = header.sequence();
             ValueDecoder decoder = new ValueDecoder(charsets.database(), charsets.national());
-            rows = new RowPipeline(dict, decoder.databaseCharset(), owners);
-            builder = new MessageBuilder(new EventJson(header.dbName(), decoder), owners);
+            rows = new RowPipeline(dict, decoder.databaseCharset(), filter);
+            for (String missing : rows.missingTables()) {
+                log.println("table " + missing + " is not in the dictionary");
+            }
+            builder = new MessageBuilder(new EventJson(header.dbName(), decoder), filter);
             assembler = new TransactionAssembler(header.majorVersion(), tx -> {
                 if (!tx.rolledBack()) {
                     committed.add(tx);

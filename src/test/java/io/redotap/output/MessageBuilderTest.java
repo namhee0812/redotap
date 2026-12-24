@@ -196,4 +196,17 @@ class MessageBuilderTest {
         assertEquals(List.of("104.0", "104.1"), positions(got));
         assertEquals(2, assembled[0]);
     }
+
+    @Test
+    void ddlOfATableThatIsNotListedIsNotSent() throws Exception {
+        builder = new MessageBuilder(new EventJson("DB", new ValueDecoder("AL32UTF8", "AL16UTF16")),
+                new TableFilter(List.of("APP"), List.of("APP.T")));
+        add(begin(2, 3, 7));
+        add(ddl(2, 3, 7, 1, 1, 1, "APP", "T2", 600, sql("create table t2 (id number)")));
+        add(ddl(2, 3, 7, 15, 1, 1, "APP", "T", OBJ, sql("alter table t add (c3 number)")));
+        add(commit(2, 3, 7, 0));
+        List<Message> out = build(0);
+        assertEquals(3, out.size());
+        assertTrue(out.get(1).json().contains("\"table\":\"T\""));
+    }
 }
