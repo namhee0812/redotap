@@ -10,8 +10,8 @@ Debezium Oracle 커넥터의 OpenLogReplicator 어댑터(`database.connection.ad
 
 | 항목 | 값 |
 |---|---|
-| 실행 | JDK 17 이상. 그 밖의 라이브러리는 필요 없다 (Oracle JDBC 는 jar 안에 들어 있다) |
-| 빌드 | JDK 17, 인터넷 접속 (Maven 이 의존성을 받는다). Maven 은 `mvnw` 가 받는다 |
+| 실행 | JDK 21 을 권한다 (17 이상이면 돈다). 실제 redo 검증은 Temurin 21.0.13 에서 한다. 2026-12-24 전까지의 검증은 Temurin 17.0.21 에서 했다. 그 밖의 라이브러리는 필요 없다 (Oracle JDBC 는 jar 안에 들어 있다) |
+| 빌드 | JDK 17 이상 (jar 는 Java 17 대상으로 만든다. 17 과 21 어느 쪽에서도 돈다), 인터넷 접속 (Maven 이 의존성을 받는다). Maven 은 `mvnw` 가 받는다 |
 | 실행 위치 | redo 파일을 읽을 수 있는 곳. 지금은 Oracle 서버 위에서 redo 파일을 직접 연다 |
 | OS 계정 | redo 파일을 읽을 수 있는 계정 (보통 `oracle`). root 권한은 필요 없다 |
 | Oracle | 19c (19.20, 단일 인스턴스, 파일 시스템, 리틀 엔디안) 에서만 확인했다 |
@@ -35,7 +35,7 @@ Debezium Oracle 커넥터의 OpenLogReplicator 어댑터(`database.connection.ad
   redotap         실행 스크립트 (저장소 최상위의 것)
   redotap.jar     빌드한 jar (target/redotap-0.1.0-SNAPSHOT.jar 를 이 이름으로)
   redotap.conf    설정 (redotap.conf.example 을 복사해 고친다)
-  jdk/            JDK 17 을 푼 것. JAVA_HOME 이나 PATH 에 JDK 17 이 있으면 없어도 된다
+  jdk/            JDK 21 을 푼 것. JAVA_HOME 이나 PATH 에 JDK 17 이상이 있으면 없어도 된다
   work/           로그, pid 파일, 체크포인트 파일 (스크립트가 만든다)
 ```
 
