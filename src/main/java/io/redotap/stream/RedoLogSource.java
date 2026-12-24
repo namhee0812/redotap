@@ -130,6 +130,11 @@ public final class RedoLogSource implements MessageSource {
     public void run(Resume from, Sink sink) throws IOException, RedoFormatException, SQLException, InterruptedException {
         Checkpoint.Restart saved = checkpoint.restart();
         long sequence = saved != null ? saved.sequence() : finder.sequenceOf(from.scn());
+        // 맨 처음에는 지금 열려 있는 트랜잭션이 시작한 로그부터 읽는다. 그래야 그 트랜잭션이 통째로 잡힌다.
+        long requested = sequence;
+        if (saved == null) {
+            sequence = firstSequence(from.scn(), requested);
+        }
         if (saved != null && from.scn() < saved.scn()) {
             throw new RedoFormatException("requested SCN " + from.scn() + " is before the restart point at sequence "
                     + sequence + ", SCN " + saved.scn());
@@ -158,7 +163,18 @@ public final class RedoLogSource implements MessageSource {
                                 throw new RedoFormatException("requested SCN " + from.scn() + " is before sequence "
                                         + sequence + " which starts at SCN " + header.firstScn());
                             }
-                            reading = new Reading(header, saved == null ? null : saved.dictionary());
+                            try {
+                                reading = new Reading(header, saved == null ? null : saved.dictionary());
+                            } catch (SQLException e) {
+                                if (sequence == requested) {
+                                    throw e;
+                                }
+                                log.println("dictionary as of sequence " + sequence + " is not available, reading from sequence "
+                                        + requested + ": transactions that began before it are not captured: " + e.getMessage().trim());
+                                sequence = requested;
+                                path = null;
+                                continue;
+                            }
                             if (saved == null) {
                                 // 이 뒤로는 DB 에서 지난 시점의 사전을 다시 읽지 않아도 된다.
                                 checkpoint.restart(new Checkpoint.Restart(sequence, header.firstScn(),
@@ -201,6 +217,30 @@ public final class RedoLogSource implements MessageSource {
                 throw new InterruptedException();
             }
         }
+    }
+
+    /**
+     * 맨 처음 읽을 시퀀스. 요청한 SCN 보다 먼저 시작해 아직 열려 있는 트랜잭션이 있으면 그것이 시작한 로그다.
+     * 그 로그가 없으면 요청한 SCN 의 로그부터 읽고, 그 트랜잭션은 잡지 못한다고 적는다.
+     */
+    private long firstSequence(long scn, long requested) throws SQLException {
+        long oldest = finder.oldestOpenScn();
+        if (oldest == 0 || oldest >= scn) {
+            return requested;
+        }
+        long earlier;
+        try {
+            earlier = finder.sequenceOf(oldest);
+        } catch (SQLException e) {
+            log.println("a transaction is open since SCN " + oldest + " and its log is not available, reading from sequence "
+                    + requested + ": transactions that began before it are not captured");
+            return requested;
+        }
+        if (earlier < requested) {
+            log.println("a transaction is open since SCN " + oldest + ", reading from sequence " + earlier);
+            return earlier;
+        }
+        return requested;
     }
 
     /** 헤더의 시퀀스가 맞는 첫 후보. 없으면 NULL. */

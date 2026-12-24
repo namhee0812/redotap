@@ -53,6 +53,11 @@ class RedoLogSourceTest {
     private final List<Checkpoint.Restart> points = new ArrayList<>();
     private final ByteArrayOutputStream logBytes = new ByteArrayOutputStream();
     private int sequenceLookups;
+    /** 이 SCN 부터는 sequence 11 에 있다고 답한다. 기본은 전부 sequence 10. */
+    private long secondLogFrom = Long.MAX_VALUE;
+    private long oldestOpen;
+    private long lostBefore;
+    private long dictionaryLostBefore;
 
     /** 컬럼 둘짜리 테이블 APP.T. */
     private static SysDictionary dictionary(long scn) {
@@ -68,9 +73,17 @@ class RedoLogSourceTest {
 
     private final LogFinder finder = new LogFinder() {
         @Override
-        public long sequenceOf(long scn) {
+        public long sequenceOf(long scn) throws SQLException {
             sequenceLookups++;
-            return 10;
+            if (scn < lostBefore) {
+                throw new SQLException("no online or archived log holds SCN " + scn);
+            }
+            return scn >= secondLogFrom ? 11 : 10;
+        }
+
+        @Override
+        public long oldestOpenScn() {
+            return oldestOpen;
         }
 
         @Override
@@ -81,8 +94,11 @@ class RedoLogSourceTest {
 
     private final DictionarySource dictionaries = new DictionarySource() {
         @Override
-        public SysDictionary load(long scn) {
+        public SysDictionary load(long scn) throws SQLException {
             loadedAt.add(scn);
+            if (scn < dictionaryLostBefore) {
+                throw new SQLException("ORA-01555: snapshot too old");
+            }
             return dictionary(scn);
         }
 
@@ -246,6 +262,64 @@ class RedoLogSourceTest {
         assertEquals(1, points.size());
         assertEquals(11, points.get(0).sequence());
         assertEquals(2011, points.get(0).scn());
+    }
+
+    /** sequence 10 에서 시작해 sequence 11 에서 커밋하는 트랜잭션과 그 뒤의 트랜잭션 둘. */
+    private void spanningLogs() throws IOException {
+        RedoFileBuilder first = new RedoFileBuilder();
+        tx(first, 1010, 1);
+        beginTx(first, 1020, 2);
+        insert(first, 1021, 2, 2);
+        write(first, "redo10", 10, 1000, 2000);
+        RedoFileBuilder second = new RedoFileBuilder();
+        insert(second, 2010, 2, 3);
+        commitTx(second, 2011, 2);
+        tx(second, 2020, 3);
+        tx(second, 2030, 4);
+        write(second, "redo11", 11, 2000, Scn.NONE);
+        secondLogFrom = 2000;
+    }
+
+    @Test
+    void firstStartReadsFromTheLogOfTheOldestOpenTransaction() throws Exception {
+        spanningLogs();
+        oldestOpen = 1020;
+        run(checkpoint(), new Resume(2000, 0L), 10);
+        assertEquals(List.of("2011.0B", "2011.1R", "2011.2R", "2011.3C", "2022.0B", "2022.1R", "2022.2C", "2032.0B",
+                "2032.1R", "2032.2C"), received);
+        assertEquals(List.of(1000L), loadedAt);
+        assertTrue(logBytes.toString().contains("a transaction is open since SCN 1020, reading from sequence 10"));
+    }
+
+    @Test
+    void firstStartWithoutAnOlderOpenTransactionReadsFromTheRequestedLog() throws Exception {
+        spanningLogs();
+        oldestOpen = 2020;
+        run(checkpoint(), new Resume(2000, 0L), 6);
+        assertEquals(List.of("2022.0B", "2022.1R", "2022.2C", "2032.0B", "2032.1R", "2032.2C"), received);
+        assertEquals(List.of(2000L), loadedAt);
+        assertTrue(logBytes.toString().contains("reading from sequence 11"));
+    }
+
+    @Test
+    void firstStartFallsBackWhenTheLogOfTheOpenTransactionIsGone() throws Exception {
+        spanningLogs();
+        oldestOpen = 1020;
+        lostBefore = 2000;
+        run(checkpoint(), new Resume(2000, 0L), 6);
+        assertEquals(List.of("2022.0B", "2022.1R", "2022.2C", "2032.0B", "2032.1R", "2032.2C"), received);
+        assertTrue(logBytes.toString().contains("a transaction is open since SCN 1020 and its log is not available"));
+    }
+
+    @Test
+    void firstStartFallsBackWhenTheOlderDictionaryCannotBeLoaded() throws Exception {
+        spanningLogs();
+        oldestOpen = 1020;
+        dictionaryLostBefore = 2000;
+        run(checkpoint(), new Resume(2000, 0L), 6);
+        assertEquals(List.of("2022.0B", "2022.1R", "2022.2C", "2032.0B", "2032.1R", "2032.2C"), received);
+        assertEquals(List.of(1000L, 2000L), loadedAt);
+        assertTrue(logBytes.toString().contains("dictionary as of sequence 10 is not available, reading from sequence 11"));
     }
 
     @Test
