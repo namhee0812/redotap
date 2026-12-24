@@ -247,7 +247,7 @@ class TransactionAssemblerTest {
     @Test
     void ddlWithoutOpenTransactionIsCounted() throws Exception {
         add(io.redotap.testutil.TxRedo.ddl(2, 3, 7, 12, 1, 1, "APP", "T", 500, sql("drop table t")));
-        assertEquals(1, assembler.stats().ddlStatements);
+        assertEquals(0, assembler.stats().ddlStatements);
         assertEquals(1, assembler.stats().ddlWithoutTransaction);
     }
 
@@ -260,6 +260,52 @@ class TransactionAssemblerTest {
         add(commit(2, 3, 7, 0));
         assertEquals(0, ended.get(0).ddls().size());
         assertEquals(3, assembler.stats().ddlVectors);
+        assertEquals(0, assembler.stats().ddlStatements);
+        assertEquals(1, assembler.stats().ddlIncomplete);
+    }
+
+    @Test
+    void ddlSplitOverSeveralVectorsIsJoined() throws Exception {
+        add(begin(2, 3, 7));
+        add(io.redotap.testutil.TxRedo.ddlFirst(2, 3, 7, 1, 3, "APP", "T", 500, sql("create table t (")));
+        add(io.redotap.testutil.TxRedo.ddlNext(2, 3, 7, 1, 2, 3, sql("id number, ")));
+        add(io.redotap.testutil.TxRedo.ddlNext(2, 3, 7, 1, 3, 3, sql("v varchar2(10))\0")));
+        add(io.redotap.testutil.TxRedo.ddl(2, 3, 7, 9, 1, 1, "APP", "T_PK", 500, sql("create index t_pk on t(id)")));
+        add(commit(2, 3, 7, 0));
+        Transaction tx = ended.get(0);
+        assertEquals(2, tx.ddls().size());
+        assertEquals("create table t (id number, v varchar2(10))", new String(tx.ddls().get(0).sql()));
+        assertEquals("T", new String(tx.ddls().get(0).name()));
+        assertEquals(500, tx.ddls().get(0).obj());
+        assertEquals("create index t_pk on t(id)", new String(tx.ddls().get(1).sql()));
+        assertEquals(4, assembler.stats().ddlVectors);
+        assertEquals(2, assembler.stats().ddlStatements);
+        assertEquals(0, assembler.stats().ddlIncomplete);
+    }
+
+    @Test
+    void ddlPiecesOfTwoTransactionsDoNotMix() throws Exception {
+        add(begin(2, 3, 7));
+        add(begin(4, 5, 9));
+        add(io.redotap.testutil.TxRedo.ddlFirst(2, 3, 7, 1, 2, "APP", "A", 500, sql("create table a (")));
+        add(io.redotap.testutil.TxRedo.ddlFirst(4, 5, 9, 1, 2, "APP", "B", 501, sql("create table b (")));
+        add(io.redotap.testutil.TxRedo.ddlNext(4, 5, 9, 1, 2, 2, sql("y number)\0")));
+        add(io.redotap.testutil.TxRedo.ddlNext(2, 3, 7, 1, 2, 2, sql("x number)\0")));
+        add(commit(2, 3, 7, 0));
+        add(commit(4, 5, 9, 0));
+        assertEquals("create table a (x number)", new String(ended.get(0).ddls().get(0).sql()));
+        assertEquals("create table b (y number)", new String(ended.get(1).ddls().get(0).sql()));
+    }
+
+    @Test
+    void ddlWithAMissingPieceIsDroppedAndCounted() throws Exception {
+        add(begin(2, 3, 7));
+        add(io.redotap.testutil.TxRedo.ddlFirst(2, 3, 7, 1, 3, "APP", "T", 500, sql("create table t (")));
+        add(io.redotap.testutil.TxRedo.ddlNext(2, 3, 7, 1, 3, 3, sql("v varchar2(10))\0")));
+        add(io.redotap.testutil.TxRedo.ddlNext(2, 3, 7, 1, 2, 2, sql("stray\0")));
+        add(commit(2, 3, 7, 0));
+        assertEquals(0, ended.get(0).ddls().size());
+        assertEquals(1, assembler.stats().ddlIncomplete);
         assertEquals(0, assembler.stats().ddlStatements);
     }
 

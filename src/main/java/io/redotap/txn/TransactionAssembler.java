@@ -8,6 +8,7 @@ import io.redotap.parser.OpCodes;
 import io.redotap.parser.RedoRecord;
 import io.redotap.parser.TxVectors;
 import io.redotap.parser.TxVectors.UndoHead;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -33,6 +34,10 @@ public final class TransactionAssembler {
     private static final int DDL_HEAD_SLOT = 6;
     private static final int DDL_HEAD_SQN = 8;
     private static final int DDL_HEAD_TYPE = 12;
+    private static final int DDL_FIELD_PIECE = 2;
+    private static final int DDL_HEAD_KIND = 16;
+    private static final int DDL_KIND_STATEMENT = 0;
+    private static final int DDL_KIND_CONTINUED = 1;
     private static final int DDL_HEAD_SEQ = 18;
     private static final int DDL_HEAD_COUNT = 20;
 
@@ -149,31 +154,65 @@ public final class TransactionAssembler {
     }
 
     /**
-     * 문장 하나를 통째로 담은 벡터만 트랜잭션에 단다. 그 밖의 것(문장 없이 컬럼 정보만 담은 것 등)은 센다.
-     * 여러 벡터로 나뉜 문장은 실제 redo 에서 보지 못해 다루지 않는다.
+     * 문장을 담은 벡터를 트랜잭션에 단다. 긴 문장은 여러 벡터로 나뉘어 온다. 첫 조각에 소유자와 이름이 있고
+     * 나머지 조각에는 이어지는 글만 있다. 문장이 아닌 것(컬럼 정보만 담은 것 등)은 세기만 한다.
      */
     private void ddl(ChangeVector v) throws RedoFormatException {
         stats.ddlVectors++;
-        if (v.fieldCount() < DDL_FIELD_OBJ || v.fieldLength(DDL_FIELD_HEAD) < DDL_HEAD_LENGTH
-                || v.u16(DDL_FIELD_HEAD, DDL_HEAD_SEQ) != 1 || v.u16(DDL_FIELD_HEAD, DDL_HEAD_COUNT) != 1
-                || v.fieldLength(DDL_FIELD_SQL) < 2 || v.fieldLength(DDL_FIELD_OWNER) == 0
-                || v.fieldLength(DDL_FIELD_NAME) == 0) {
+        if (v.fieldCount() < DDL_FIELD_PIECE || v.fieldLength(DDL_FIELD_HEAD) < DDL_HEAD_LENGTH) {
             return;
         }
-        stats.ddlStatements++;
+        int kind = v.u16(DDL_FIELD_HEAD, DDL_HEAD_KIND);
+        int seq = v.u16(DDL_FIELD_HEAD, DDL_HEAD_SEQ);
+        int count = v.u16(DDL_FIELD_HEAD, DDL_HEAD_COUNT);
+        boolean first = kind == DDL_KIND_STATEMENT && seq == 1 && count >= 1 && v.fieldCount() >= DDL_FIELD_OBJ
+                && v.fieldLength(DDL_FIELD_SQL) >= 2 && v.fieldLength(DDL_FIELD_OWNER) > 0
+                && v.fieldLength(DDL_FIELD_NAME) > 0;
+        boolean next = kind == DDL_KIND_CONTINUED && seq > 1 && seq <= count;
+        if (!first && !next) {
+            return;
+        }
         Xid xid = new Xid(v.u16(DDL_FIELD_HEAD, DDL_HEAD_USN), v.u16(DDL_FIELD_HEAD, DDL_HEAD_SLOT),
                 v.u32(DDL_FIELD_HEAD, DDL_HEAD_SQN));
         Transaction tx = find(xid, v);
         if (tx == null) {
-            stats.ddlWithoutTransaction++;
+            if (first) {
+                stats.ddlWithoutTransaction++;
+            }
             return;
         }
+        Transaction.PendingDdl pending = tx.pendingDdl();
+        if (first) {
+            if (pending != null) {
+                stats.ddlIncomplete++;
+            }
+            pending = new Transaction.PendingDdl(v.u16(DDL_FIELD_HEAD, DDL_HEAD_TYPE),
+                    v.bytes(DDL_FIELD_OWNER, 0, v.fieldLength(DDL_FIELD_OWNER)),
+                    v.bytes(DDL_FIELD_NAME, 0, v.fieldLength(DDL_FIELD_NAME)),
+                    v.fieldLength(DDL_FIELD_OBJ) >= 4 ? v.u32(DDL_FIELD_OBJ, 0) : 0, count,
+                    v.bytes(DDL_FIELD_SQL, 0, v.fieldLength(DDL_FIELD_SQL)));
+        } else {
+            if (pending == null || pending.count != count || pending.received + 1 != seq) {
+                // 첫 조각이 없거나 순서가 어긋났다. 모으던 것이 있으면 버린다.
+                if (pending != null) {
+                    stats.ddlIncomplete++;
+                    tx.pendingDdl(null);
+                }
+                return;
+            }
+            pending.sql.writeBytes(v.bytes(DDL_FIELD_PIECE, 0, v.fieldLength(DDL_FIELD_PIECE)));
+            pending.received = seq;
+        }
+        if (pending.received < pending.count) {
+            tx.pendingDdl(pending);
+            return;
+        }
+        tx.pendingDdl(null);
+        byte[] sql = pending.sql.toByteArray();
         // 문장은 0 으로 끝난다.
-        tx.add(new TxDdl(v.u16(DDL_FIELD_HEAD, DDL_HEAD_TYPE),
-                v.bytes(DDL_FIELD_OWNER, 0, v.fieldLength(DDL_FIELD_OWNER)),
-                v.bytes(DDL_FIELD_NAME, 0, v.fieldLength(DDL_FIELD_NAME)),
-                v.fieldLength(DDL_FIELD_OBJ) >= 4 ? v.u32(DDL_FIELD_OBJ, 0) : 0,
-                v.bytes(DDL_FIELD_SQL, 0, v.fieldLength(DDL_FIELD_SQL) - 1)));
+        int length = sql.length > 0 && sql[sql.length - 1] == 0 ? sql.length - 1 : sql.length;
+        tx.add(new TxDdl(pending.type, pending.owner, pending.name, pending.obj, Arrays.copyOf(sql, length)));
+        stats.ddlStatements++;
     }
 
     private static long key(int usn, int slot, int conId) {
@@ -218,6 +257,10 @@ public final class TransactionAssembler {
         if (tx == null) {
             stats.endWithoutTransaction++;
             return;
+        }
+        if (tx.pendingDdl() != null) {
+            stats.ddlIncomplete++;
+            tx.pendingDdl(null);
         }
         boolean rollback = TxVectors.commitIsRollback(v);
         tx.end(v.record().scn(), rollback);

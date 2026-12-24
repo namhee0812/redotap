@@ -112,6 +112,7 @@ public final class TxnsCommand {
         row(out, "tx_encrypted_vectors", s.encryptedVectors);
         row(out, "tx_ddl_vectors", s.ddlVectors);
         row(out, "tx_ddl_statements", s.ddlStatements);
+        row(out, "tx_ddl_incomplete", s.ddlIncomplete);
         row(out, "tx_ddl_without_transaction", s.ddlWithoutTransaction);
         row(out, "tx_open", s.open);
     }

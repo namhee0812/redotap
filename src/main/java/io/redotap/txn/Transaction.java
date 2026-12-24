@@ -1,6 +1,7 @@
 package io.redotap.txn;
 
 import io.redotap.common.Xid;
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -15,6 +16,27 @@ public final class Transaction {
     private final List<TxDdl> ddls = new ArrayList<>();
     private long commitScn;
     private boolean rolledBack;
+    private PendingDdl pendingDdl;
+
+    /** 여러 벡터로 나뉘어 오는 DDL 문장. 조각을 다 받을 때까지 모은다. */
+    static final class PendingDdl {
+        final int type;
+        final byte[] owner;
+        final byte[] name;
+        final long obj;
+        final int count;
+        final ByteArrayOutputStream sql = new ByteArrayOutputStream();
+        int received = 1;
+
+        PendingDdl(int type, byte[] owner, byte[] name, long obj, int count, byte[] first) {
+            this.type = type;
+            this.owner = owner;
+            this.name = name;
+            this.obj = obj;
+            this.count = count;
+            sql.writeBytes(first);
+        }
+    }
 
     Transaction(Xid xid, int conId, long beginScn) {
         this.xid = xid;
@@ -57,6 +79,14 @@ public final class Transaction {
 
     void add(TxDdl ddl) {
         ddls.add(ddl);
+    }
+
+    PendingDdl pendingDdl() {
+        return pendingDdl;
+    }
+
+    void pendingDdl(PendingDdl pending) {
+        this.pendingDdl = pending;
     }
 
     void add(TxOp op) {

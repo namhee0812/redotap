@@ -103,6 +103,26 @@ public final class TxRedo {
                 name.getBytes(java.nio.charset.StandardCharsets.US_ASCII), none, number);
     }
 
+    /** 여러 벡터로 나뉜 DDL 문장의 첫 조각. 글은 주는 그대로 담는다. */
+    public static byte[] ddlFirst(int usn, int slot, long sqn, int type, int count, String owner, String name, long obj,
+            byte[] text) {
+        ByteBuffer head = field(24);
+        head.putShort(4, (short) usn).putShort(6, (short) slot).putInt(8, (int) sqn).putShort(12, (short) type)
+                .putShort(18, (short) 1).putShort(20, (short) count);
+        byte[] none = new byte[0];
+        return make(24, 1, 0, head.array(), owner.getBytes(java.nio.charset.StandardCharsets.US_ASCII), none, none, none,
+                none, none, text, owner.getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                name.getBytes(java.nio.charset.StandardCharsets.US_ASCII), none, field(4).putInt(0, (int) obj).array());
+    }
+
+    /** 여러 벡터로 나뉜 DDL 문장의 이어지는 조각. 마지막 조각의 글은 0 으로 끝나야 한다. */
+    public static byte[] ddlNext(int usn, int slot, long sqn, int type, int seq, int count, byte[] text) {
+        ByteBuffer head = field(24);
+        head.putShort(4, (short) usn).putShort(6, (short) slot).putInt(8, (int) sqn).putShort(12, (short) type)
+                .putShort(16, (short) 1).putShort(18, (short) seq).putShort(20, (short) count);
+        return make(24, 1, 0, head.array(), text);
+    }
+
     private static byte[] make(int layer, int code, int cls, byte[]... fields) {
         return vector(32, layer, code, cls, 4, 5, CON_ID, 0, fields);
     }
