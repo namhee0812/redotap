@@ -7,7 +7,6 @@ import io.redotap.dict.DictionaryLoader;
 import io.redotap.dict.SysDictionary;
 import io.redotap.output.EventJson;
 import io.redotap.output.MessageBuilder;
-import io.redotap.output.MessageBuilder.Message;
 import io.redotap.output.RowPipeline;
 import io.redotap.output.ValueDecoder;
 import io.redotap.parser.Lwn;
@@ -257,6 +256,22 @@ public final class RedoLogSource implements MessageSource {
         return null;
     }
 
+    /** 받는 쪽이 이미 받은 트랜잭션인지. 순번까지 봐야 하면 행 수를 먼저 세고, 건너뛸 때는 그 순번을 쓴다. */
+    private static boolean skips(Reading reading, Transaction tx, Resume from) throws RedoFormatException {
+        if (!from.needsLastIndex(tx.commitScn())) {
+            return from.skips(tx.commitScn(), 0);
+        }
+        long size = reading.builder.size(tx, reading.rows.countOutput(tx));
+        if (size == 0) {
+            return true;
+        }
+        if (from.skips(tx.commitScn(), reading.builder.firstIdx(tx) + size - 1)) {
+            reading.builder.skip(tx, size);
+            return true;
+        }
+        return false;
+    }
+
     private void process(Reading reading, Lwn lwn, Resume from, Sink sink)
             throws RedoFormatException, IOException {
         long time = timeNanos(lwn.timestamp());
@@ -264,14 +279,14 @@ public final class RedoLogSource implements MessageSource {
             reading.assembler.add(record);
             for (Transaction tx : reading.committed) {
                 reading.offerPoint(tx, sink);
-                List<Message> messages = reading.builder.build(tx, reading.rows.process(tx), time);
-                if (messages.isEmpty() || from.skips(messages)) {
+                if (skips(reading, tx, from)) {
+                    // 보내지 않아도 사전 변경은 반영해야 한다.
+                    reading.rows.process(tx, row -> { });
                     continue;
                 }
-                for (Message message : messages) {
-                    sink.send(message);
+                if (reading.builder.send(tx, to -> reading.rows.process(tx, to), time, sink::send) > 0) {
+                    reading.sentScn = tx.commitScn();
                 }
-                reading.sentScn = tx.commitScn();
             }
             reading.committed.clear();
         }

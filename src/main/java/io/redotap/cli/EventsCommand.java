@@ -13,6 +13,7 @@ import io.redotap.stream.RedoLogSource;
 import io.redotap.txn.Transaction;
 import io.redotap.txn.TransactionAssembler;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.io.PrintStream;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -73,12 +74,15 @@ public final class EventsCommand {
             for (RedoRecord record : lwn.records()) {
                 assembler.add(record);
                 for (Transaction tx : committed) {
-                    List<MessageBuilder.Message> built = builder.build(tx, rows.process(tx), time);
-                    for (MessageBuilder.Message message : built) {
-                        out.println(message.json());
+                    long built;
+                    try {
+                        built = builder.send(tx, to -> rows.process(tx, to), time, m -> out.println(m.json()));
+                    } catch (IOException e) {
+                        // 출력 스트림에 쓰는 것이라 나오지 않는다.
+                        throw new UncheckedIOException(e);
                     }
-                    transactions += built.isEmpty() ? 0 : 1;
-                    messages += built.size();
+                    transactions += built == 0 ? 0 : 1;
+                    messages += built;
                 }
                 committed.clear();
             }

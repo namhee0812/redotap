@@ -74,14 +74,7 @@ public final class DictionaryTracker {
     public boolean apply(List<RowChange> rows) {
         boolean changed = false;
         for (RowChange row : rows) {
-            if (!isSystemTable(row.table())) {
-                continue;
-            }
-            try {
-                changed |= applyRow(row);
-            } catch (RedoFormatException | RuntimeException e) {
-                rowsFailed++;
-            }
+            changed |= offer(row);
         }
         if (changed) {
             prune();
@@ -89,8 +82,21 @@ public final class DictionaryTracker {
         return changed;
     }
 
+    /** 행 하나가 사전 테이블의 것이면 반영한다. 사전이 바뀌었으면 true 이고, 트랜잭션 끝에 {@link #prune} 을 불러야 한다. */
+    public boolean offer(RowChange row) {
+        if (!isSystemTable(row.table())) {
+            return false;
+        }
+        try {
+            return applyRow(row);
+        } catch (RedoFormatException | RuntimeException e) {
+            rowsFailed++;
+            return false;
+        }
+    }
+
     /** 대상 소유자의 객체에 딸리지 않은 행을 지운다. 행이 들어오는 순서에 기대지 않으려고 트랜잭션 끝에 한다. */
-    private void prune() {
+    public void prune() {
         dict.removeIf(SysUser.class, u -> !owners.contains(u.name()));
         Set<Long> users = new HashSet<>();
         dict.users().forEach(u -> users.add(u.user()));

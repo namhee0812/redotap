@@ -14,6 +14,8 @@ import io.redotap.txn.TxOp;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * 트랜잭션의 연산을 행 단위 변경으로 바꾼다. 묶인 조각들의 값을 컬럼 자리에 놓아 전 값과 후 값을 만든다.
@@ -34,7 +36,7 @@ public final class RowAssembler {
     private static final int IMAGE_LONG = 0xFE;
 
     private TableMap tables;
-    private final RowStats stats = new RowStats();
+    private RowStats stats = new RowStats();
 
     public RowAssembler(TableMap tables) {
         this.tables = tables;
@@ -82,6 +84,25 @@ public final class RowAssembler {
     /** 커밋된 트랜잭션의 행 변경을 연산 순서대로 돌려준다. */
     public List<RowChange> assemble(Transaction tx) throws RedoFormatException {
         List<RowChange> out = new ArrayList<>();
+        assemble(tx, out::add);
+        return out;
+    }
+
+    /** 행 변경의 수만 센다. 통계는 건드리지 않는다. */
+    public long count(Transaction tx, Predicate<RowChange> wanted) throws RedoFormatException {
+        RowStats kept = stats;
+        stats = new RowStats();
+        long[] count = {0};
+        try {
+            assemble(tx, row -> count[0] += wanted.test(row) ? 1 : 0);
+        } finally {
+            stats = kept;
+        }
+        return count[0];
+    }
+
+    /** 행 변경을 연산 순서대로 하나씩 넘긴다. 목록을 만들지 않는다. */
+    public void assemble(Transaction tx, Consumer<RowChange> out) throws RedoFormatException {
         RowGrouper.group(tx, obj -> tables.find(obj) != null, stats, new RowGrouper.Handler() {
             @Override
             public void row(RowChange.Kind kind, List<Piece> pieces) {
@@ -94,10 +115,9 @@ public final class RowAssembler {
                 multiRows(op, tables.find(op.obj()), insert ? op.redo() : op.undo(), insert ? 2 : 4, kind, out);
             }
         });
-        return out;
     }
 
-    private void emit(List<Piece> pieces, RowChange.Kind kind, TableDef table, List<RowChange> out) {
+    private void emit(List<Piece> pieces, RowChange.Kind kind, TableDef table, Consumer<RowChange> out) {
         for (Piece p : pieces) {
             if (p.undo().unsupported() != null || (p.redo() != null && p.redo().unsupported() != null)) {
                 stats.rowsUnsupported++;
@@ -153,7 +173,7 @@ public final class RowAssembler {
             case DELETE -> stats.rowsDelete++;
             default -> stats.rowsUpdate++;
         }
-        out.add(new RowChange(kind, table, at.op().obj(), at.op().dataObj(), bdba, slot, before, after));
+        out.accept(new RowChange(kind, table, at.op().obj(), at.op().dataObj(), bdba, slot, before, after));
     }
 
     /** 값이 없거나 NULL 이면 보충 로그의 값으로 채운다. */
@@ -246,7 +266,7 @@ public final class RowAssembler {
 
     /** 다건 연산의 행 이미지들을 푼다. 머리는 kdoField, 행별 길이는 그다음 필드, 이미지는 그다음 필드에 있다. */
     private void multiRows(TxOp op, TableDef table, ChangeVector v, int kdoField, RowChange.Kind kind,
-            List<RowChange> out) throws RedoFormatException {
+            Consumer<RowChange> out) throws RedoFormatException {
         Kdo kdo = Kdo.parse(v, kdoField);
         int sizes = kdoField + 1;
         int data = kdoField + 2;
@@ -295,10 +315,10 @@ public final class RowAssembler {
             int slot = kdo.slotOf(v, kdoField, r);
             if (kind == RowChange.Kind.INSERT) {
                 stats.rowsInsert++;
-                out.add(new RowChange(kind, table, op.obj(), op.dataObj(), kdo.bdba(), slot, new byte[width][], row));
+                out.accept(new RowChange(kind, table, op.obj(), op.dataObj(), kdo.bdba(), slot, new byte[width][], row));
             } else {
                 stats.rowsDelete++;
-                out.add(new RowChange(kind, table, op.obj(), op.dataObj(), kdo.bdba(), slot, row, new byte[width][]));
+                out.accept(new RowChange(kind, table, op.obj(), op.dataObj(), kdo.bdba(), slot, row, new byte[width][]));
             }
         }
     }

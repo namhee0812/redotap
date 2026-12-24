@@ -1,8 +1,5 @@
 package io.redotap.stream;
 
-import io.redotap.output.MessageBuilder.Message;
-import java.util.List;
-
 /**
  * 받는 쪽이 이어받을 위치. idx 가 NULL 이면 그 SCN 까지의 커밋을 전부 받은 것이다.
  *
@@ -12,14 +9,18 @@ import java.util.List;
 public record Resume(long scn, Long idx) {
 
     /**
-     * 트랜잭션 하나의 메시지를 통째로 건너뛸지. 이 위치가 가운데 든 트랜잭션은 건너뛰지 않고 처음부터 다시 보낸다.
-     * 받는 쪽이 앞부분을 순번으로 버린다.
+     * 커밋 SCN 이 cScn 이고 마지막 메시지의 순번이 lastIdx 인 트랜잭션을 통째로 건너뛸지.
+     * 이 위치가 가운데 든 트랜잭션은 건너뛰지 않고 처음부터 다시 보낸다. 받는 쪽이 앞부분을 순번으로 버린다.
      */
-    public boolean skips(List<Message> transaction) {
-        Message last = transaction.get(transaction.size() - 1);
-        if (last.cScn() != scn) {
-            return last.cScn() < scn;
+    public boolean skips(long cScn, long lastIdx) {
+        if (cScn != scn) {
+            return cScn < scn;
         }
-        return idx == null || last.cIdx() <= idx;
+        return idx == null || lastIdx <= idx;
+    }
+
+    /** 건너뛸지가 마지막 메시지의 순번에 달렸는지. 아니면 {@link #skips} 에 순번으로 아무 값이나 줘도 된다. */
+    public boolean needsLastIndex(long cScn) {
+        return cScn == scn && idx != null;
     }
 }
