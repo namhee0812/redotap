@@ -17,5 +17,8 @@ owners=DBZTEST
 # 로그 끝까지 읽은 뒤 새 redo 를 다시 확인하기까지 쉬는 시간(ms). 없으면 50.
 #poll.interval.ms=50
 
+# 힙 메모리의 상한(MB). 없으면 512. 커밋 전 트랜잭션을 메모리에 들고 있으므로 가장 큰 트랜잭션이 들어갈 만큼 준다.
+#memory.max.mb=512
+
 # 받는 쪽이 확인한 위치와 다시 읽기 시작할 로그 시퀀스를 적는 파일
 checkpoint.file=work/redotap.chk

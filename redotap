@@ -30,6 +30,13 @@ JAR=$HOME_DIR/redotap.jar
 [ -f "$JAR" ] || JAR=$(ls "$HOME_DIR"/target/redotap-*.jar 2>/dev/null | grep -v original | head -1)
 [ -n "$JAR" ] && [ -f "$JAR" ] || fail "redotap.jar not found in $HOME_DIR (build with ./mvnw package)"
 
+# 설정의 memory.max.mb 를 힙 상한으로 넘긴다. 없으면 512. 값이 잘못됐으면 서버가 설정 오류로 끝낸다.
+heap_option() {
+  local mb
+  mb=$(sed -n 's/^[[:space:]]*memory\.max\.mb[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$CONF" 2>/dev/null | tail -1)
+  echo "-Xmx${mb:-512}m"
+}
+
 # pid 파일의 프로세스가 이 jar 로 뜬 것일 때만 떠 있다고 본다.
 running() {
   [ -f "$PID_FILE" ] || return 1
@@ -42,13 +49,13 @@ running() {
 case "${1:-run}" in
   run)
     [ -f "$CONF" ] || fail "config file not found: $CONF (copy redotap.conf.example)"
-    exec "$JAVA" -jar "$JAR" serve "$CONF"
+    exec "$JAVA" "$(heap_option)" -jar "$JAR" serve "$CONF"
     ;;
   start)
     [ -f "$CONF" ] || fail "config file not found: $CONF (copy redotap.conf.example)"
     running && fail "already running, pid $(cat "$PID_FILE")"
     mkdir -p "$WORK" || fail "cannot create $WORK"
-    nohup "$JAVA" -jar "$JAR" serve "$CONF" >> "$LOG_FILE" 2>&1 < /dev/null &
+    nohup "$JAVA" "$(heap_option)" -jar "$JAR" serve "$CONF" >> "$LOG_FILE" 2>&1 < /dev/null &
     echo $! > "$PID_FILE"
     sleep 1
     running || { tail -5 "$LOG_FILE" >&2; fail "did not start, see $LOG_FILE"; }

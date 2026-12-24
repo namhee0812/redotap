@@ -44,6 +44,7 @@ class ServeConfigTest {
         ServeConfig config = load(write(BASE + "db.password=pw\n", "rw-------"), Map.of());
         assertEquals(50917, config.port());
         assertEquals(ServeConfig.DEFAULT_POLL_INTERVAL_MILLIS, config.pollIntervalMillis());
+        assertEquals(ServeConfig.DEFAULT_MEMORY_MAX_MB, config.memoryMaxMb());
         assertEquals("jdbc:oracle:thin:@//h:1521/s", config.dbUrl());
         assertEquals("cdc", config.dbUser());
         assertEquals("pw", config.dbPassword());
@@ -113,6 +114,14 @@ class ServeConfigTest {
             assertTrue(failure(without, "rw-------", env).contains("missing " + key), key);
             assertTrue(failure(without + key + "=  \n", "rw-------", env).contains("missing " + key), key);
         }
+    }
+
+    @Test
+    void memoryMaxMustBeANumberInRange() throws Exception {
+        Map<String, String> env = Map.of(ServeConfig.PASSWORD_ENV, "pw");
+        assertEquals(2048, load(write(BASE + "memory.max.mb=2048\n", "rw-------"), env).memoryMaxMb());
+        assertTrue(failure(BASE + "memory.max.mb=512m\n", "rw-------", env).contains("not a number"));
+        assertTrue(failure(BASE + "memory.max.mb=64\n", "rw-------", env).contains("out of range"));
     }
 
     @Test

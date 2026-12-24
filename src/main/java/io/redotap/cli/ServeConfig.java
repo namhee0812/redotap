@@ -20,16 +20,18 @@ import java.util.function.Function;
  * @param checkpointFile 확인받은 위치를 적는 파일
  * @param owners 내보낼 테이블의 소유자
  * @param pollIntervalMillis 로그 끝에서 새 redo 를 다시 확인하기까지 쉬는 시간
+ * @param memoryMaxMb 힙의 상한(MB). 실행 스크립트가 이 값으로 JVM 을 띄운다
  */
 public record ServeConfig(int port, Path checkpointFile, String dbUrl, String dbUser, String dbPassword,
-        List<String> owners, long pollIntervalMillis) {
+        List<String> owners, long pollIntervalMillis, int memoryMaxMb) {
 
     public static final long DEFAULT_POLL_INTERVAL_MILLIS = 50;
+    public static final int DEFAULT_MEMORY_MAX_MB = 512;
 
     public static final String PASSWORD_ENV = "REDOTAP_DB_PASSWORD";
 
     private static final Set<String> KEYS = Set.of("port", "checkpoint.file", "db.url", "db.user",
-            "db.password", "owners", "poll.interval.ms");
+            "db.password", "owners", "poll.interval.ms", "memory.max.mb");
 
     /** 설정이 잘못됐을 때. 메시지는 그대로 사용자에게 보여 준다. */
     public static final class InvalidConfigException extends Exception {
@@ -81,6 +83,18 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
                 throw new InvalidConfigException("poll.interval.ms in " + file + " is out of range: " + poll);
             }
         }
+        int memory = DEFAULT_MEMORY_MAX_MB;
+        String memoryText = p.getProperty("memory.max.mb", "").trim();
+        if (!memoryText.isEmpty()) {
+            try {
+                memory = Integer.parseInt(memoryText);
+            } catch (NumberFormatException e) {
+                throw new InvalidConfigException("memory.max.mb in " + file + " is not a number");
+            }
+            if (memory < 128 || memory > 1_048_576) {
+                throw new InvalidConfigException("memory.max.mb in " + file + " is out of range: " + memory);
+            }
+        }
         String password = env.apply(PASSWORD_ENV);
         if (password == null || password.isEmpty()) {
             password = p.getProperty("db.password", "").trim();
@@ -90,7 +104,7 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
             checkPrivate(file);
         }
         return new ServeConfig(port, base.resolve(required(p, file, "checkpoint.file")), required(p, file, "db.url"),
-                required(p, file, "db.user"), password, owners, poll);
+                required(p, file, "db.user"), password, owners, poll, memory);
     }
 
     private static String required(Properties p, Path file, String key) throws InvalidConfigException {
