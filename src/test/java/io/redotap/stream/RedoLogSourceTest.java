@@ -61,6 +61,7 @@ class RedoLogSourceTest {
     /** 이 SCN 부터는 sequence 11 에 있다고 답한다. 기본은 전부 sequence 10. */
     private long secondLogFrom = Long.MAX_VALUE;
     private long oldestOpen;
+    private long currentSequence = 10;
     private long lostBefore;
     private long dictionaryLostBefore;
 
@@ -84,6 +85,11 @@ class RedoLogSourceTest {
                 throw new SQLException("no online or archived log holds SCN " + scn);
             }
             return scn >= secondLogFrom ? 11 : 10;
+        }
+
+        @Override
+        public long currentSequence() {
+            return currentSequence;
         }
 
         @Override

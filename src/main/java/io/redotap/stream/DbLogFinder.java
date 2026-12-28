@@ -21,6 +21,7 @@ public final class DbLogFinder implements LogFinder {
             + " UNION SELECT SEQUENCE#, FIRST_CHANGE# FROM V$ARCHIVED_LOG WHERE THREAD# = 1 AND DELETED = 'NO'"
             + " AND NAME IS NOT NULL AND STANDBY_DEST = 'NO' AND RESETLOGS_CHANGE# = " + THIS_INCARNATION
             + ") WHERE FIRST_CHANGE# <= ?";
+    private static final String SQL_CURRENT = "SELECT SEQUENCE# FROM V$LOG WHERE THREAD# = 1 AND STATUS = 'CURRENT'";
     private static final String SQL_OLDEST_OPEN = "SELECT NVL(MIN(START_SCN), 0) FROM V$TRANSACTION WHERE START_SCN > 0";
     private static final String SQL_ONLINE = "SELECT F.MEMBER FROM V$LOG L JOIN V$LOGFILE F ON F.GROUP# = L.GROUP#"
             + " WHERE L.THREAD# = 1 AND L.SEQUENCE# = ? AND F.TYPE = 'ONLINE' ORDER BY F.MEMBER";
@@ -51,6 +52,18 @@ public final class DbLogFinder implements LogFinder {
                 }
                 return sequence;
             }
+        }
+    }
+
+    @Override
+    public long currentSequence() throws SQLException {
+        try (Connection conn = DriverManager.getConnection(url, user, password);
+                PreparedStatement st = conn.prepareStatement(SQL_CURRENT);
+                ResultSet rs = st.executeQuery()) {
+            if (!rs.next()) {
+                throw new SQLException("no current log in V$LOG");
+            }
+            return rs.getLong(1);
         }
     }
 

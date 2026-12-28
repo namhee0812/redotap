@@ -16,6 +16,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.LongPredicate;
+import java.util.function.LongSupplier;
+import java.util.function.LongUnaryOperator;
 
 /**
  * 처리 순서로 들어오는 레코드에서 트랜잭션을 조립한다.
@@ -47,7 +49,8 @@ public final class TransactionAssembler {
     private final AssemblerStats stats = new AssemblerStats();
     private final TxSwap swap;
     private long memoryBytes;
-    private LongPredicate wanted = obj -> true;
+    private LongUnaryOperator marks = obj -> 1;
+    private LongSupplier heldElsewhere = () -> 0;
 
     /**
      * @param majorVersion redo 의 메이저 버전
@@ -71,7 +74,32 @@ public final class TransactionAssembler {
      * 넣지 않은 연산을 되돌리는 롤백 벡터도 같은 답으로 버려야 남은 연산과 짝이 맞는다.
      */
     public void objectFilter(LongPredicate wanted) {
-        this.wanted = wanted;
+        this.marks = obj -> wanted.test(obj) ? 1 : 0;
+    }
+
+    /**
+     * 객체 번호를 받아 표시(비트들)를 답하게 한다. 0 이면 그 객체의 연산을 넣지 않고, 아니면 넣으면서
+     * 트랜잭션의 표시에 더한다. 부르는 때마다 묻는다.
+     */
+    public void objectMarks(LongUnaryOperator marks) {
+        this.marks = marks;
+    }
+
+    /** 끝난 트랜잭션들이 아직 메모리에 들고 있는 크기를 답하게 한다. 내리는 기준에 열린 것과 합쳐 센다. */
+    public void heldElsewhere(LongSupplier bytes) {
+        this.heldElsewhere = bytes;
+    }
+
+    /** 끝난 트랜잭션의 메모리에 있는 연산을 파일로 내린다. 다른 스레드에 넘기기 전에만 부른다. */
+    public void swapOut(Transaction ended) {
+        if (swap != null) {
+            ended.swapOut(swap);
+        }
+    }
+
+    /** 내리기 시작하는 기준. 내리지 않으면 {@link Long#MAX_VALUE}. */
+    public long swapLimit() {
+        return swap == null ? Long.MAX_VALUE : swap.limitBytes();
     }
 
     /** 열린 트랜잭션들의 연산이 메모리에서 차지하는 크기(어림값). */
@@ -83,13 +111,18 @@ public final class TransactionAssembler {
     private void addOp(Transaction tx, TxOp op) {
         long before = tx.memoryBytes();
         tx.add(op);
+        tx.mark(marks.applyAsLong(op.obj()));
         memoryBytes += tx.memoryBytes() - before;
         stats.opsAdded++;
-        if (swap == null || memoryBytes <= swap.limitBytes()) {
+        if (swap == null) {
+            return;
+        }
+        long held = heldElsewhere.getAsLong();
+        if (memoryBytes + held <= swap.limitBytes()) {
             return;
         }
         // 기준 바로 밑에서 연산마다 내리지 않도록 여유를 두고 내린다.
-        long target = swap.limitBytes() / 4 * 3;
+        long target = Math.max(0, swap.limitBytes() / 4 * 3 - held);
         while (memoryBytes > target) {
             Transaction largest = null;
             for (Transaction candidate : open.values()) {
@@ -340,7 +373,7 @@ public final class TransactionAssembler {
             return;
         }
         UndoHead head = TxVectors.undoHead(undo);
-        if (!wanted.test(head.obj())) {
+        if (marks.applyAsLong(head.obj()) == 0) {
             stats.opsFiltered++;
             return;
         }
@@ -367,7 +400,7 @@ public final class TransactionAssembler {
             stats.opsSkipped++;
             return;
         }
-        if (!wanted.test(head.obj())) {
+        if (marks.applyAsLong(head.obj()) == 0) {
             stats.opsFiltered++;
             return;
         }
@@ -393,7 +426,7 @@ public final class TransactionAssembler {
             return;
         }
         UndoHead head = TxVectors.rollbackHead(undo);
-        if (!wanted.test(head.obj())) {
+        if (marks.applyAsLong(head.obj()) == 0) {
             stats.rollbackFiltered++;
             return;
         }
@@ -424,7 +457,7 @@ public final class TransactionAssembler {
             stats.rollbackIgnored++;
             return;
         }
-        if (!wanted.test(head.obj())) {
+        if (marks.applyAsLong(head.obj()) == 0) {
             stats.rollbackFiltered++;
             return;
         }

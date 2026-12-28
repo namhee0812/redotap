@@ -11,11 +11,7 @@ import io.redotap.output.RowPipeline;
 import io.redotap.output.TableFilter;
 import io.redotap.output.ValueDecoder;
 import io.redotap.parser.Lwn;
-import io.redotap.parser.LwnReader;
 import io.redotap.parser.RedoRecord;
-import io.redotap.reader.BlockCursor;
-import io.redotap.reader.BlockStatus;
-import io.redotap.reader.RedoFile;
 import io.redotap.reader.RedoFileHeader;
 import io.redotap.txn.Transaction;
 import io.redotap.txn.TransactionAssembler;
@@ -23,14 +19,13 @@ import io.redotap.txn.TxSwap;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.io.PrintStream;
-import java.nio.file.NoSuchFileException;
-import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TreeMap;
+import java.util.function.LongSupplier;
 
 /**
  * redo 로그를 시퀀스 순서로 이어 읽어 메시지를 만든다. 쓰이고 있는 로그의 끝에 닿으면 새로 쓰이기를 기다리고,
@@ -138,14 +133,33 @@ public final class RedoLogSource implements MessageSource {
         }
     }
 
+    /** 읽기를 끝낼 자리를 답하는 쪽. */
+    public interface Stop {
+        /**
+         * 다음에 읽을 묶음이 sequence 의 block 에서 시작할 때, 읽지 않고 끝낼지.
+         * oldestOpenBegin 은 지금 열려 있는 트랜잭션 중 가장 이른 시작 SCN 을 준다 (없으면 {@link Scn#NONE}).
+         */
+        boolean at(long sequence, long block, LongSupplier oldestOpenBegin);
+    }
+
     @Override
     public void run(Resume from, Sink sink) throws IOException, RedoFormatException, SQLException, InterruptedException {
+        runUntil(from, sink, null);
+    }
+
+    /**
+     * stop 이 끝내라고 할 때까지 읽어 보낸다. 그때 열려 있던 트랜잭션은 버린다.
+     *
+     * @return 보낸 메시지의 위치를 매긴 빌더. 이어서 보낼 메시지의 순번은 여기서 이어진다
+     */
+    public MessageBuilder runUntil(Resume from, Sink sink, Stop stop)
+            throws IOException, RedoFormatException, SQLException, InterruptedException {
         // 내려 둔 파일은 이어 쓰지 않는다. 읽기를 시작할 때마다 redo 에서 다시 만든다.
         if (swap != null) {
             swap.clear();
         }
         try {
-            read(from, sink);
+            return read(from, sink, stop);
         } catch (UncheckedIOException e) {
             throw e.getCause();
         } finally {
@@ -155,147 +169,80 @@ public final class RedoLogSource implements MessageSource {
         }
     }
 
-    private void read(Resume from, Sink sink) throws IOException, RedoFormatException, SQLException, InterruptedException {
+    private MessageBuilder read(Resume from, Sink sink, Stop stop)
+            throws IOException, RedoFormatException, SQLException, InterruptedException {
+        LogFollower follower = new LogFollower(finder, log, pollMillis);
         Checkpoint.Restart saved = checkpoint.restart();
-        long sequence = saved != null ? saved.sequence() : finder.sequenceOf(from.scn());
+        long first = saved != null ? saved.sequence() : finder.sequenceOf(from.scn());
         // 맨 처음에는 지금 열려 있는 트랜잭션이 시작한 로그부터 읽는다. 그래야 그 트랜잭션이 통째로 잡힌다.
-        long requested = sequence;
+        long requested = first;
         if (saved == null) {
-            sequence = firstSequence(from.scn(), requested);
+            first = follower.firstSequence(from.scn(), requested);
         }
         if (saved != null && from.scn() < saved.scn()) {
             throw new RedoFormatException("requested SCN " + from.scn() + " is before the restart point at sequence "
-                    + sequence + ", SCN " + saved.scn());
+                    + first + ", SCN " + saved.scn());
         }
-        log.println("reading from sequence " + sequence + (saved != null && saved.dictionary() != null
+        log.println("reading from sequence " + first + (saved != null && saved.dictionary() != null
                 ? " with the dictionary saved at SCN " + saved.scn() : ""));
-        Reading reading = null;
-        long block = RedoFile.FIRST_DATA_BLOCK;
-        Path path = null;
-        while (true) {
-            boolean progress = false;
-            boolean closed = false;
-            boolean partial = false;
-            if (path == null) {
-                path = locate(sequence);
-            }
-            if (path != null) {
-                try (RedoFile file = RedoFile.open(path)) {
-                    RedoFileHeader header = file.header();
-                    // 온라인 로그가 다음 시퀀스로 재사용됐으면 아카이브된 것을 다시 찾는다. 읽던 블록부터 이어 읽는다.
-                    if (header.sequence() != sequence) {
-                        path = null;
-                    } else {
-                        if (reading == null) {
-                            if (from.scn() < header.firstScn()) {
-                                throw new RedoFormatException("requested SCN " + from.scn() + " is before sequence "
-                                        + sequence + " which starts at SCN " + header.firstScn());
-                            }
-                            try {
-                                reading = new Reading(header, saved == null ? null : saved.dictionary());
-                            } catch (SQLException e) {
-                                if (sequence == requested) {
-                                    throw e;
-                                }
-                                log.println("dictionary as of sequence " + sequence + " is not available, reading from sequence "
-                                        + requested + ": transactions that began before it are not captured: " + e.getMessage().trim());
-                                sequence = requested;
-                                path = null;
-                                continue;
-                            }
-                            if (saved == null) {
-                                // 이 뒤로는 DB 에서 지난 시점의 사전을 다시 읽지 않아도 된다.
-                                checkpoint.restart(new Checkpoint.Restart(sequence, header.firstScn(),
-                                        DictionaryCodec.encode(reading.dict, header.firstScn())));
-                            }
-                        }
-                        reading.firstScns.put(header.firstScn(), sequence);
-                        BlockCursor cursor = file.cursor(block);
-                        LwnReader reader = new LwnReader(cursor);
-                        for (Lwn lwn = reader.next(); lwn != null; lwn = reader.next()) {
-                            progress = true;
-                            process(reading, lwn, from, sink);
-                        }
-                        // 완성된 묶음까지만 처리했다. 다음에는 그 뒤부터 다시 읽는다.
-                        block = reader.nextLwnBlock();
-                        partial = reader.partial();
-                        if (cursor.stopStatus() == BlockStatus.OVERWRITTEN) {
-                            path = null;
-                        } else {
-                            closed = header.nextScn() != Scn.NONE;
-                        }
+        Reading[] reading = {null};
+        follower.follow(first, new LogFollower.Handler() {
+            @Override
+            public long open(long sequence, RedoFileHeader header) throws IOException, RedoFormatException, SQLException {
+                if (reading[0] == null) {
+                    if (from.scn() < header.firstScn()) {
+                        throw new RedoFormatException("requested SCN " + from.scn() + " is before sequence "
+                                + sequence + " which starts at SCN " + header.firstScn());
                     }
-                } catch (NoSuchFileException e) {
-                    path = null;
+                    try {
+                        reading[0] = new Reading(header, saved == null ? null : saved.dictionary());
+                    } catch (SQLException e) {
+                        if (sequence == requested) {
+                            throw e;
+                        }
+                        log.println("dictionary as of sequence " + sequence + " is not available, reading from sequence "
+                                + requested + ": transactions that began before it are not captured: " + e.getMessage().trim());
+                        return requested;
+                    }
+                    if (saved == null) {
+                        // 이 뒤로는 DB 에서 지난 시점의 사전을 다시 읽지 않아도 된다.
+                        checkpoint.restart(new Checkpoint.Restart(sequence, header.firstScn(),
+                                DictionaryCodec.encode(reading[0].dict, header.firstScn())));
+                    }
                 }
+                reading[0].firstScns.put(header.firstScn(), sequence);
+                return -1;
             }
-            if (closed && !progress) {
-                // 닫힌 로그를 한 번 더 읽어도 새 것이 없었다. 다 읽은 것이다.
-                if (partial) {
-                    throw new RedoFormatException("sequence " + sequence + " ends in the middle of an lwn at block " + block);
-                }
-                sequence++;
-                block = RedoFile.FIRST_DATA_BLOCK;
-                path = null;
-                log.println("moving to sequence " + sequence);
-            } else if (!progress) {
-                Thread.sleep(pollMillis);
+
+            @Override
+            public void lwn(long sequence, long block, Lwn lwn) throws IOException, RedoFormatException {
+                process(reading[0], lwn, from, sink);
             }
-            if (Thread.interrupted()) {
-                throw new InterruptedException();
+
+            @Override
+            public boolean stop(long sequence, long block) {
+                return stop != null && stop.at(sequence, block, reading[0].assembler::oldestOpenBeginScn);
             }
-        }
+        });
+        return reading[0].builder;
     }
 
-    /**
-     * 맨 처음 읽을 시퀀스. 요청한 SCN 보다 먼저 시작해 아직 열려 있는 트랜잭션이 있으면 그것이 시작한 로그다.
-     * 그 로그가 없으면 요청한 SCN 의 로그부터 읽고, 그 트랜잭션은 잡지 못한다고 적는다.
-     */
-    private long firstSequence(long scn, long requested) throws SQLException {
-        long oldest = finder.oldestOpenScn();
-        if (oldest == 0 || oldest >= scn) {
-            return requested;
-        }
-        long earlier;
-        try {
-            earlier = finder.sequenceOf(oldest);
-        } catch (SQLException e) {
-            log.println("a transaction is open since SCN " + oldest + " and its log is not available, reading from sequence "
-                    + requested + ": transactions that began before it are not captured");
-            return requested;
-        }
-        if (earlier < requested) {
-            log.println("a transaction is open since SCN " + oldest + ", reading from sequence " + earlier);
-            return earlier;
-        }
-        return requested;
-    }
-
-    /** 헤더의 시퀀스가 맞는 첫 후보. 없으면 NULL. */
-    private Path locate(long sequence) throws SQLException {
-        for (Path candidate : finder.find(sequence)) {
-            try (RedoFile file = RedoFile.open(candidate)) {
-                if (file.header().sequence() == sequence) {
-                    return candidate;
-                }
-            } catch (IOException | RedoFormatException e) {
-                // 다음 후보를 본다. 지워진 아카이브나 재사용 중인 온라인 로그가 그렇다.
-            }
-        }
-        return null;
+    /** 트랜잭션에서 내보낼 행 변경의 수를 세는 쪽. */
+    interface RowCount {
+        long of(Transaction tx) throws RedoFormatException;
     }
 
     /** 받는 쪽이 이미 받은 트랜잭션인지. 순번까지 봐야 하면 행 수를 먼저 세고, 건너뛸 때는 그 순번을 쓴다. */
-    private static boolean skips(Reading reading, Transaction tx, Resume from) throws RedoFormatException {
+    static boolean skips(MessageBuilder builder, RowCount rows, Transaction tx, Resume from) throws RedoFormatException {
         if (!from.needsLastIndex(tx.commitScn())) {
             return from.skips(tx.commitScn(), 0);
         }
-        long size = reading.builder.size(tx, reading.rows.countOutput(tx));
+        long size = builder.size(tx, rows.of(tx));
         if (size == 0) {
             return true;
         }
-        if (from.skips(tx.commitScn(), reading.builder.firstIdx(tx) + size - 1)) {
-            reading.builder.skip(tx, size);
+        if (from.skips(tx.commitScn(), builder.firstIdx(tx) + size - 1)) {
+            builder.skip(tx, size);
             return true;
         }
         return false;
@@ -309,7 +256,7 @@ public final class RedoLogSource implements MessageSource {
             for (Transaction tx : reading.committed) {
                 reading.offerPoint(tx, sink);
                 try {
-                    if (skips(reading, tx, from)) {
+                    if (skips(reading.builder, reading.rows::countOutput, tx, from)) {
                         // 보내지 않아도 사전 변경은 반영해야 한다.
                         reading.rows.process(tx, row -> { });
                         continue;

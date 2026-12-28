@@ -128,6 +128,11 @@ public final class TableMap {
         return stored;
     }
 
+    /** 표에 든 객체 번호 전부. 파티션과 서브파티션의 번호도 들어 있다. */
+    public Set<Long> objs() {
+        return Collections.unmodifiableSet(byObj.keySet());
+    }
+
     /** obj 가 추출 대상 테이블(또는 그 파티션)이 아니면 NULL. */
     public TableDef find(long obj) {
         return byObj.get(obj);

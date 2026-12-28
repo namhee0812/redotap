@@ -12,6 +12,7 @@ public final class TableFilter {
 
     private final Set<String> owners;
     private final Set<String> tables;
+    private boolean none;
 
     /**
      * @param owners 대상 소유자
@@ -26,6 +27,13 @@ public final class TableFilter {
         return new TableFilter(owners, Set.of());
     }
 
+    /** 어떤 테이블도 고르지 않는다. 사전은 이 소유자들의 객체를 따라간다. */
+    public static TableFilter none(Collection<String> owners) {
+        TableFilter filter = new TableFilter(owners, Set.of());
+        filter.none = true;
+        return filter;
+    }
+
     /** 대상 소유자. 사전은 이 소유자들의 객체를 전부 가진다. */
     public Set<String> owners() {
         return owners;
@@ -37,6 +45,6 @@ public final class TableFilter {
     }
 
     public boolean wants(String owner, String name) {
-        return owners.contains(owner) && (tables.isEmpty() || tables.contains(owner + "." + name));
+        return !none && owners.contains(owner) && (tables.isEmpty() || tables.contains(owner + "." + name));
     }
 }

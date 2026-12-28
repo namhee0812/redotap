@@ -41,6 +41,7 @@ public final class Transaction {
     private Path swapFile;
     private long swappedOps;
     private long swapWritten;
+    private long marks;
 
     /** 여러 벡터로 나뉘어 오는 DDL 문장. 조각을 다 받을 때까지 모은다. */
     static final class PendingDdl {
@@ -149,8 +150,17 @@ public final class Transaction {
         }
     }
 
+    /** 연산을 넣을 때 조립기가 그 객체에 대해 받은 표시들의 합. 부분 롤백으로 빠진 연산의 표시도 남아 있다. */
+    public long marks() {
+        return marks;
+    }
+
+    void mark(long bits) {
+        marks |= bits;
+    }
+
     /** 메모리에 있는 연산들의 크기(어림값). */
-    long memoryBytes() {
+    public long memoryBytes() {
         return memoryBytes;
     }
 

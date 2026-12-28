@@ -8,7 +8,9 @@ import io.redotap.stream.Checkpoint;
 import io.redotap.stream.MessageSource;
 import io.redotap.stream.DbDictionarySource;
 import io.redotap.stream.DbLogFinder;
+import io.redotap.stream.GroupSource;
 import io.redotap.stream.PrefixLog;
+import io.redotap.stream.SharedReader;
 import io.redotap.stream.RedoLogSource;
 import io.redotap.dict.DictionaryLoader;
 import java.sql.Connection;
@@ -31,7 +33,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.List;
 import java.util.function.Function;
 
@@ -221,20 +225,40 @@ public final class Main {
                 if (config.groupsMax() > cores) {
                     err.println("groups.max " + config.groupsMax() + " is above the " + cores + " processors of this host");
                 }
-                // 그룹마다 따로 읽으므로 내리는 기준도 그룹 수로 나눈다.
-                long each = swapBytes / config.groups().size();
+                // 내리는 기준의 절반은 같이 읽는 쪽이, 나머지는 따라잡느라 따로 읽는 그룹들이 나눠 쓴다.
+                long each = swapBytes / 2 / config.groups().size();
+                Map<String, TableFilter> filters = new LinkedHashMap<>();
                 for (ServeConfig.Group group : config.groups()) {
                     List<String> tables = new ArrayList<>(group.tables());
                     if (config.heartbeatTable() != null) {
                         tables.add(config.heartbeatTable());
                     }
-                    Path file = config.checkpointFile();
-                    Path checkpointFile = file.resolveSibling(file.getFileName() + "-" + group.name());
-                    err.println("group " + group.name() + ": " + tables.size() + " tables, checkpoint " + checkpointFile);
-                    channels.add(channel(config, group.name(), tables, checkpointFile,
-                            new TxSwap(config.swapPath().resolve(group.name()), each),
-                            new PrefixLog(err, "group " + group.name() + ": ")));
+                    filters.put(group.name(), new TableFilter(config.owners(), tables));
                 }
+                Path file = config.checkpointFile();
+                SharedReader shared = new SharedReader(
+                        new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),
+                        new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
+                        new Checkpoint(file.resolveSibling(file.getFileName() + ".shared")), config.owners(), filters,
+                        new PrefixLog(err, "shared reader: "), config.pollIntervalMillis(),
+                        new TxSwap(config.swapPath(), swapBytes / 2), (long) config.queueMaxMb() << 20);
+                for (ServeConfig.Group group : config.groups()) {
+                    Path checkpointFile = file.resolveSibling(file.getFileName() + "-" + group.name());
+                    TableFilter filter = filters.get(group.name());
+                    err.println("group " + group.name() + ": " + filter.tables().size() + " tables, checkpoint " + checkpointFile);
+                    PrintStream log = new PrefixLog(err, "group " + group.name() + ": ");
+                    Checkpoint checkpoint = new Checkpoint(checkpointFile);
+                    RedoLogSource own = new RedoLogSource(
+                            new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),
+                            new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
+                            checkpoint, filter, log, config.pollIntervalMillis(),
+                            new TxSwap(config.swapPath().resolve(group.name()), each));
+                    channels.add(new StreamServer.Channel(group.name(), new GroupSource(group.name(), shared, own, log),
+                            checkpoint));
+                }
+                Thread reader = new Thread(shared, "redotap-reader");
+                reader.setDaemon(true);
+                reader.start();
             }
             try (ServerSocket server = new ServerSocket(config.port())) {
                 new StreamServer(channels, err).serve(server);

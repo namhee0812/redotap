@@ -204,7 +204,7 @@ class ServeConfigTest {
         assertEquals(List.of(), config.groups());
         assertEquals(3, config.groupsMax());
         assertEquals(null, config.heartbeatTable());
-        assertEquals(0, config.queueMaxMb());
+        assertEquals(ServeConfig.DEFAULT_QUEUE_MAX_MB, config.queueMaxMb());
     }
 
     @Test
@@ -236,7 +236,7 @@ class ServeConfigTest {
         assertTrue(failure(BASE + "groups.max=1\ngroup.a=APP.A\ngroup.b=APP.B\n", "rw-------", ENV)
                 .contains("2 groups in"));
         assertTrue(failure(BASE + "group.a=APP.A\n", "rw-------", ENV).contains("missing groups.max"));
-        for (String bad : List.of("0", "-1", "x", "1025")) {
+        for (String bad : List.of("0", "-1", "x", "61")) {
             assertTrue(failure(BASE + "groups.max=" + bad + "\n", "rw-------", ENV).contains("groups.max"), bad);
         }
         assertEquals(1, load(write(BASE + "groups.max=1\ngroup.a=APP.A\n", "rw-------"), ENV).groups().size());

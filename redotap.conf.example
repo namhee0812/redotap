@@ -24,6 +24,8 @@ owners=DBZTEST
 #group.pay=DBZTEST.PAYMENTS
 # 모든 그룹에 같이 보내는 테이블 하나 (커넥터의 하트비트 테이블). 그룹 줄에는 적지 않는다.
 #heartbeat.table=CDC.HEARTBEAT
+# 커넥터가 느릴 때 그룹 하나가 아직 보내지 못한 것을 들고 기다려 주는 크기. 없으면 4G. 넘으면 그 그룹만 따로 다시 읽어 보낸다.
+#queue.max=4G
 
 # 로그 끝까지 읽은 뒤 새 redo 를 다시 확인하기까지 쉬는 시간(ms). 없으면 50.
 #poll.interval.ms=50

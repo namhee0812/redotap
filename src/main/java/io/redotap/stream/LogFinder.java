@@ -10,6 +10,9 @@ public interface LogFinder {
     /** scn 이 든 로그의 시퀀스. 그 로그를 더는 찾을 수 없으면 예외. */
     long sequenceOf(long scn) throws SQLException;
 
+    /** 지금 쓰이고 있는 로그의 시퀀스. */
+    long currentSequence() throws SQLException;
+
     /** 지금 열려 있는 트랜잭션 중 가장 먼저 시작한 것의 시작 SCN. 없으면 0. */
     long oldestOpenScn() throws SQLException;
 

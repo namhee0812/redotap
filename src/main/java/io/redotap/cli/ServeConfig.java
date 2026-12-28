@@ -32,7 +32,7 @@ import java.util.function.Function;
  * @param groups 커넥터마다 따로 보낼 테이블 묶음. 이름 순이다. 비어 있으면 커넥터 하나에 전부 보낸다
  * @param groupsMax 둘 수 있는 그룹 수. 그룹이 없으면 0 일 수 있다
  * @param heartbeatTable 모든 그룹에 보내는 테이블("소유자.테이블"). 없으면 null
- * @param queueMaxMb 그룹 하나가 아직 보내지 못한 것을 이만큼(MB)까지 들고 있는다. 0 이면 정하지 않은 것이다
+ * @param queueMaxMb 그룹 하나가 아직 보내지 못한 것을 이만큼(MB)까지 들고 있는다
  */
 public record ServeConfig(int port, Path checkpointFile, String dbUrl, String dbUser, String dbPassword,
         List<String> owners, List<String> tables, long pollIntervalMillis, int memoryMaxMb, int memorySwapMb,
@@ -49,7 +49,9 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
 
     private static final String GROUP_PREFIX = "group.";
     private static final Pattern GROUP_NAME = Pattern.compile("[A-Za-z0-9_-]+");
-    private static final int MAX_GROUPS = 1024;
+    /** 읽는 쪽이 그룹을 비트 하나씩으로 표시해서 이보다 많이 둘 수 없다. */
+    private static final int MAX_GROUPS = 60;
+    public static final int DEFAULT_QUEUE_MAX_MB = 4096;
     private static final int MIN_QUEUE_MB = 16;
 
     public static final long DEFAULT_POLL_INTERVAL_MILLIS = 50;
@@ -142,7 +144,7 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
                 }
             }
         }
-        int queueMb = 0;
+        int queueMb = DEFAULT_QUEUE_MAX_MB;
         String queueText = p.getProperty("queue.max", "").trim();
         if (!queueText.isEmpty()) {
             queueMb = megabytes("queue.max", queueText, file, MIN_QUEUE_MB, MAX_MEMORY_MB);
