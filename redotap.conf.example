@@ -17,6 +17,14 @@ owners=DBZTEST
 # 내보낼 테이블. 있으면 이 테이블들만 보낸다. 커넥터의 table.include.list 와 같은 목록을 적는다.
 #tables=DBZTEST.ORDERS,DBZTEST.ORDER_ITEMS
 
+# 테이블을 묶어 커넥터 여러 개로 나눠 받을 때. tables 대신 그룹마다 한 줄씩 적고, 커넥터의 openlogreplicator.source 에
+# 그룹 이름을 적는다. 한 테이블은 한 그룹에만 든다. groups.max 는 둘 수 있는 그룹 수다 (그룹이 있으면 꼭 적는다).
+#groups.max=2
+#group.orders=DBZTEST.ORDERS,DBZTEST.ORDER_ITEMS
+#group.pay=DBZTEST.PAYMENTS
+# 모든 그룹에 같이 보내는 테이블 하나 (커넥터의 하트비트 테이블). 그룹 줄에는 적지 않는다.
+#heartbeat.table=CDC.HEARTBEAT
+
 # 로그 끝까지 읽은 뒤 새 redo 를 다시 확인하기까지 쉬는 시간(ms). 없으면 50.
 #poll.interval.ms=50
 

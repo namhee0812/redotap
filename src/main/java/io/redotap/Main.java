@@ -8,6 +8,7 @@ import io.redotap.stream.Checkpoint;
 import io.redotap.stream.MessageSource;
 import io.redotap.stream.DbDictionarySource;
 import io.redotap.stream.DbLogFinder;
+import io.redotap.stream.PrefixLog;
 import io.redotap.stream.RedoLogSource;
 import io.redotap.dict.DictionaryLoader;
 import java.sql.Connection;
@@ -197,14 +198,6 @@ public final class Main {
             err.println("error: " + e.getMessage());
             return Outcome.EXIT_USAGE;
         }
-        if (!config.groups().isEmpty()) {
-            int cores = Runtime.getRuntime().availableProcessors();
-            if (config.groupsMax() > cores) {
-                err.println("groups.max " + config.groupsMax() + " is above the " + cores + " processors of this host");
-            }
-            err.println("error: " + config.groups().size() + " groups are set but this build serves one connector only");
-            return Outcome.EXIT_ERROR;
-        }
         try {
             // 최소 보충 로깅이 없으면 여러 조각으로 기록된 행을 묶을 수 없다.
             try (Connection conn = DriverManager.getConnection(config.dbUrl(), config.dbUser(), config.dbPassword())) {
@@ -217,22 +210,51 @@ public final class Main {
             // 실행 스크립트를 거치지 않고 띄우면 두 값이 다를 수 있다.
             long heap = Runtime.getRuntime().maxMemory();
             long swapBytes = config.memorySwapMb() > 0 ? (long) config.memorySwapMb() << 20 : heap / SWAP_DIVISOR;
-            TxSwap swap = new TxSwap(config.swapPath(), swapBytes);
             err.println("heap limit " + (heap >> 20) + " MB, memory.max " + config.memoryMaxMb()
                     + " MB, transactions move to " + config.swapPath() + " above " + (swapBytes >> 20) + " MB");
-            Checkpoint checkpoint = new Checkpoint(config.checkpointFile());
-            MessageSource source = new RedoLogSource(
-                    new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),
-                    new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
-                    checkpoint, new TableFilter(config.owners(), config.tables()), err, config.pollIntervalMillis(), swap);
+            List<StreamServer.Channel> channels = new ArrayList<>();
+            if (config.groups().isEmpty()) {
+                channels.add(channel(config, null, config.tables(), config.checkpointFile(),
+                        new TxSwap(config.swapPath(), swapBytes), err));
+            } else {
+                int cores = Runtime.getRuntime().availableProcessors();
+                if (config.groupsMax() > cores) {
+                    err.println("groups.max " + config.groupsMax() + " is above the " + cores + " processors of this host");
+                }
+                // 그룹마다 따로 읽으므로 내리는 기준도 그룹 수로 나눈다.
+                long each = swapBytes / config.groups().size();
+                for (ServeConfig.Group group : config.groups()) {
+                    List<String> tables = new ArrayList<>(group.tables());
+                    if (config.heartbeatTable() != null) {
+                        tables.add(config.heartbeatTable());
+                    }
+                    Path file = config.checkpointFile();
+                    Path checkpointFile = file.resolveSibling(file.getFileName() + "-" + group.name());
+                    err.println("group " + group.name() + ": " + tables.size() + " tables, checkpoint " + checkpointFile);
+                    channels.add(channel(config, group.name(), tables, checkpointFile,
+                            new TxSwap(config.swapPath().resolve(group.name()), each),
+                            new PrefixLog(err, "group " + group.name() + ": ")));
+                }
+            }
             try (ServerSocket server = new ServerSocket(config.port())) {
-                new StreamServer(source, checkpoint, err).serve(server);
+                new StreamServer(channels, err).serve(server);
             }
             return Outcome.EXIT_OK;
         } catch (IOException | SQLException e) {
             err.println("error: " + e);
             return Outcome.EXIT_ERROR;
         }
+    }
+
+    /** 테이블 묶음 하나를 따로 읽어 보내는 채널. */
+    private static StreamServer.Channel channel(ServeConfig config, String name, List<String> tables, Path checkpointFile,
+            TxSwap swap, PrintStream log) throws IOException {
+        Checkpoint checkpoint = new Checkpoint(checkpointFile);
+        MessageSource source = new RedoLogSource(
+                new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),
+                new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
+                checkpoint, new TableFilter(config.owners(), tables), log, config.pollIntervalMillis(), swap);
+        return new StreamServer.Channel(name, source, checkpoint);
     }
 
     private static int runRows(String[] args, PrintStream out, PrintStream err, Function<String, String> env) {
