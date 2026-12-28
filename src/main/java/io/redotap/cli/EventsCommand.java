@@ -72,6 +72,7 @@ public final class EventsCommand {
                 committed.add(tx);
             }
         });
+        assembler.objectFilter(rows::wants);
         MessageBuilder builder = new MessageBuilder(json, filter);
         LwnPass.Sink sink = lwn -> {
             long time = timeNanos(lwn.timestamp());

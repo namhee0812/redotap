@@ -96,6 +96,8 @@ public final class TxnsCommand {
         row(out, "tx_rolled_back", s.rolledBack);
         row(out, "tx_end_without_transaction", s.endWithoutTransaction);
         row(out, "tx_ops_added", s.opsAdded);
+        row(out, "tx_ops_filtered", s.opsFiltered);
+        row(out, "tx_rollback_filtered", s.rollbackFiltered);
         row(out, "tx_ops_without_transaction", s.opsWithoutTransaction);
         row(out, "tx_ops_skipped", s.opsSkipped);
         row(out, "tx_ops_rolled_back", s.opsRolledBack);

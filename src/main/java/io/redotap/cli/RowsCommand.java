@@ -71,6 +71,7 @@ public final class RowsCommand {
                 committed.add(tx);
             }
         });
+        assembler.objectFilter(rows::wants);
         LwnPass.Sink sink = lwn -> {
             for (RedoRecord record : lwn.records()) {
                 assembler.add(record);

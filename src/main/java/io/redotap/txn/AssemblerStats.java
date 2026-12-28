@@ -18,6 +18,10 @@ public final class AssemblerStats {
     public long endWithoutTransaction;
     /** 트랜잭션에 넣은 연산 수. */
     public long opsAdded;
+    /** 대상 객체의 것이 아니라 넣지 않은 연산 수. */
+    public long opsFiltered;
+    /** 대상 객체의 것이 아니라 넘긴 롤백 벡터 수. */
+    public long rollbackFiltered;
     /** 시작을 보지 못한 트랜잭션의 연산이라 버린 수. */
     public long opsWithoutTransaction;
     /** 다루지 않는 종류라 버린 연산 수. */

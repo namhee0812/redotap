@@ -74,6 +74,11 @@ public final class RowPipeline {
         }
     }
 
+    /** obj 가 지금의 사전에서 대상 테이블이나 사전 테이블(또는 그 파티션)인지. 사전이 바뀌면 답도 바뀐다. */
+    public boolean wants(long obj) {
+        return rows.wants(obj);
+    }
+
     /** 내보낼 행 변경의 수. 사전 테이블의 행은 세지 않는다. 사전도 통계도 건드리지 않는다. */
     public long countOutput(Transaction tx) throws RedoFormatException {
         return rows.count(tx, row -> !DictionaryTracker.isSystemTable(row.table()));

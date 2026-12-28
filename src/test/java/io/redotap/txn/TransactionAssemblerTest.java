@@ -155,6 +155,71 @@ class TransactionAssemblerTest {
     }
 
     @Test
+    void operationOfAnObjectThatIsNotWantedIsNotHeld() throws Exception {
+        assembler.objectFilter(obj -> obj == OBJ);
+        add(begin(2, 3, 7));
+        op(2);
+        add(undo(2, 3, 7, OBJ + 1, ADDRESS), row(2, ADDRESS, 1));
+        long held = assembler.memoryBytes();
+        add(undo(2, 3, 7, OBJ + 1, ADDRESS), row(5, ADDRESS, 1));
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(held, assembler.memoryBytes() + ended.get(0).memoryBytes());
+        assertEquals(1, ended.get(0).ops().size());
+        assertEquals(OBJ, ended.get(0).ops().get(0).obj());
+        assertEquals(2, assembler.stats().opsFiltered);
+        assertEquals(1, assembler.stats().opsAdded);
+    }
+
+    @Test
+    void rollbackOfAnOperationThatWasNotHeldLeavesTheOthers() throws Exception {
+        assembler.objectFilter(obj -> obj == OBJ);
+        add(begin(2, 3, 7));
+        op(2);
+        add(undo(2, 3, 7, OBJ + 1, ADDRESS), row(2, ADDRESS, 1));
+        add(row(3, ADDRESS, 1), rollback(11, 2, 3, OBJ + 1));
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(1, ended.get(0).ops().size());
+        assertEquals(1, assembler.stats().rollbackFiltered);
+        assertEquals(0, assembler.stats().opsRolledBack);
+        assertEquals(0, assembler.stats().rollbackMismatch);
+        assertEquals(0, assembler.stats().rollbackOnEmpty);
+    }
+
+    @Test
+    void rollbackOfAHeldOperationStillWorksBetweenOperationsThatWereNotHeld() throws Exception {
+        assembler.objectFilter(obj -> obj == OBJ);
+        add(begin(2, 3, 7));
+        op(2);
+        add(undo(2, 3, 7, OBJ + 1, ADDRESS), row(2, ADDRESS, 1));
+        op(2);
+        add(row(3, ADDRESS, 1), rollback(11, 2, 3, OBJ));
+        add(row(3, ADDRESS, 1), rollback(11, 2, 3, OBJ + 1));
+        add(row(3, ADDRESS, 1), rollback(11, 2, 3, OBJ));
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(0, ended.get(0).ops().size());
+        assertEquals(2, assembler.stats().opsRolledBack);
+        assertEquals(1, assembler.stats().rollbackFiltered);
+        assertEquals(0, assembler.stats().rollbackMismatch);
+    }
+
+    @Test
+    void theFilterIsAskedAgainForEveryOperation() throws Exception {
+        java.util.Set<Long> wanted = new java.util.HashSet<>();
+        assembler.objectFilter(wanted::contains);
+        add(begin(2, 3, 7));
+        op(2);
+        wanted.add(OBJ);
+        op(2);
+        add(commit(2, 3, 7, 0));
+
+        assertEquals(1, ended.get(0).ops().size());
+        assertEquals(1, assembler.stats().opsFiltered);
+    }
+
+    @Test
     void indexPairIsNotAdded() throws Exception {
         add(begin(2, 3, 7));
         add(undo(2, 3, 7, OBJ, ADDRESS), index());

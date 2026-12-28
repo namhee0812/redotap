@@ -113,6 +113,7 @@ public final class RedoLogSource implements MessageSource {
                             + " bytes had been written to " + swap.dir());
                 }
             }, swap);
+            assembler.objectFilter(rows::wants);
         }
 
         /**

@@ -47,6 +47,11 @@ public final class RowAssembler {
         this.tables = tables;
     }
 
+    /** obj 가 지금의 표에 든 테이블(또는 그 파티션)인지. */
+    public boolean wants(long obj) {
+        return tables.find(obj) != null;
+    }
+
     public RowStats stats() {
         return stats;
     }

@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 
 /**
  * 처리 순서로 들어오는 레코드에서 트랜잭션을 조립한다.
@@ -46,6 +47,7 @@ public final class TransactionAssembler {
     private final AssemblerStats stats = new AssemblerStats();
     private final TxSwap swap;
     private long memoryBytes;
+    private LongPredicate wanted = obj -> true;
 
     /**
      * @param majorVersion redo 의 메이저 버전
@@ -62,6 +64,14 @@ public final class TransactionAssembler {
         this.majorVersion = majorVersion;
         this.onEnd = onEnd;
         this.swap = swap;
+    }
+
+    /**
+     * 객체 번호를 받아 그 객체의 연산을 트랜잭션에 넣을지 답하게 한다. 부르는 때마다 묻는다.
+     * 넣지 않은 연산을 되돌리는 롤백 벡터도 같은 답으로 버려야 남은 연산과 짝이 맞는다.
+     */
+    public void objectFilter(LongPredicate wanted) {
+        this.wanted = wanted;
     }
 
     /** 열린 트랜잭션들의 연산이 메모리에서 차지하는 크기(어림값). */
@@ -330,6 +340,10 @@ public final class TransactionAssembler {
             return;
         }
         UndoHead head = TxVectors.undoHead(undo);
+        if (!wanted.test(head.obj())) {
+            stats.opsFiltered++;
+            return;
+        }
         checkBlockAddress(TxVectors.undoBlockAddress(undo, head), redo);
         switch (redo.opCode()) {
             case OpCodes.SESSION_INFO, OpCodes.SESSION_INFO_2, OpCodes.ROW_INSERT, OpCodes.ROW_DELETE, OpCodes.ROW_UPDATE,
@@ -351,6 +365,10 @@ public final class TransactionAssembler {
         int undoFor = head.undoFor();
         if (undoFor != TxVectors.UNDO_FOR_UNDO && undoFor != TxVectors.UNDO_FOR_INDEX && undoFor != TxVectors.UNDO_FOR_ROW) {
             stats.opsSkipped++;
+            return;
+        }
+        if (!wanted.test(head.obj())) {
+            stats.opsFiltered++;
             return;
         }
         addOp(tx, new TxOp(undo, null, head.obj(), head.dataObj()));
@@ -375,6 +393,10 @@ public final class TransactionAssembler {
             return;
         }
         UndoHead head = TxVectors.rollbackHead(undo);
+        if (!wanted.test(head.obj())) {
+            stats.rollbackFiltered++;
+            return;
+        }
         Transaction tx = findForRollback(undo, head);
         if (tx == null) {
             return;
@@ -400,6 +422,10 @@ public final class TransactionAssembler {
         if ((undoFor != TxVectors.UNDO_FOR_INDEX && undoFor != TxVectors.UNDO_FOR_ROW)
                 || (head.flags() & TxVectors.UNDO_FLAG_USER_UNDO_DONE) == 0) {
             stats.rollbackIgnored++;
+            return;
+        }
+        if (!wanted.test(head.obj())) {
+            stats.rollbackFiltered++;
             return;
         }
         Transaction tx = findForRollback(undo, head);
