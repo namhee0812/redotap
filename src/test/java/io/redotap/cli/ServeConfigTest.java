@@ -194,4 +194,77 @@ class ServeConfigTest {
     void missingFileIsAnIoError() {
         assertThrows(NoSuchFileException.class, () -> load(dir.resolve("none.conf"), Map.of()));
     }
+
+    private static final Map<String, String> ENV = Map.of(ServeConfig.PASSWORD_ENV, "pw");
+    private static final String NO_OWNERS = BASE.replace("owners=APP\n", "");
+
+    @Test
+    void withoutGroupLinesThereAreNoGroups() throws Exception {
+        ServeConfig config = load(write(BASE + "groups.max=3\n", "rw-------"), ENV);
+        assertEquals(List.of(), config.groups());
+        assertEquals(3, config.groupsMax());
+        assertEquals(null, config.heartbeatTable());
+        assertEquals(0, config.queueMaxMb());
+    }
+
+    @Test
+    void groupsAreReadInNameOrderAndTheirOwnersAreAdded() throws Exception {
+        ServeConfig config = load(write(NO_OWNERS + "groups.max=2\ngroup.pay=HR.P , APP.Q,HR.P\n"
+                + "group.orders=APP.A\nheartbeat.table=CDC.HB\nqueue.max=2G\n", "rw-------"), ENV);
+        assertEquals(List.of(new ServeConfig.Group("orders", List.of("APP.A")),
+                new ServeConfig.Group("pay", List.of("HR.P", "APP.Q"))), config.groups());
+        assertEquals(List.of("APP", "HR", "CDC"), config.owners());
+        assertEquals(List.of(), config.tables());
+        assertEquals("CDC.HB", config.heartbeatTable());
+        assertEquals(2048, config.queueMaxMb());
+    }
+
+    @Test
+    void aTableInTwoGroupsIsRefusedWithBothNames() throws Exception {
+        assertEquals("table APP.B is in both group orders and group pay",
+                failure(BASE + "groups.max=2\ngroup.pay=APP.C,APP.B\ngroup.orders=APP.A,APP.B\n", "rw-------", ENV));
+    }
+
+    @Test
+    void tablesAndGroupsTogetherAreRefused() throws Exception {
+        assertTrue(failure(BASE + "groups.max=1\ntables=APP.A\ngroup.g=APP.B\n", "rw-------", ENV)
+                .contains("both tables and group.g"));
+    }
+
+    @Test
+    void moreGroupsThanTheLimitAreRefused() throws Exception {
+        assertTrue(failure(BASE + "groups.max=1\ngroup.a=APP.A\ngroup.b=APP.B\n", "rw-------", ENV)
+                .contains("2 groups in"));
+        assertTrue(failure(BASE + "group.a=APP.A\n", "rw-------", ENV).contains("missing groups.max"));
+        for (String bad : List.of("0", "-1", "x", "1025")) {
+            assertTrue(failure(BASE + "groups.max=" + bad + "\n", "rw-------", ENV).contains("groups.max"), bad);
+        }
+        assertEquals(1, load(write(BASE + "groups.max=1\ngroup.a=APP.A\n", "rw-------"), ENV).groups().size());
+    }
+
+    @Test
+    void groupLinesAreChecked() throws Exception {
+        assertTrue(failure(BASE + "groups.max=1\ngroup.a=\n", "rw-------", ENV).contains("group a in"));
+        assertTrue(failure(BASE + "groups.max=1\ngroup.a=APP\n", "rw-------", ENV).contains("not OWNER.TABLE"));
+        for (String bad : List.of("group.=APP.A", "group.a.b=APP.A", "group.a\\ b=APP.A")) {
+            assertTrue(failure(BASE + "groups.max=1\n" + bad + "\n", "rw-------", ENV).contains("group name"), bad);
+        }
+    }
+
+    @Test
+    void heartbeatTableBelongsToNoGroupAndNeedsGroups() throws Exception {
+        assertTrue(failure(BASE + "heartbeat.table=CDC.HB\n", "rw-------", ENV).contains("only with group."));
+        assertEquals("table CDC.HB is heartbeat.table and is also in group a",
+                failure(BASE + "groups.max=1\ngroup.a=APP.A,CDC.HB\nheartbeat.table=CDC.HB\n", "rw-------", ENV));
+        assertTrue(failure(BASE + "groups.max=1\ngroup.a=APP.A\nheartbeat.table=HB\n", "rw-------", ENV)
+                .contains("not OWNER.TABLE"));
+    }
+
+    @Test
+    void queueMaxIsASize() throws Exception {
+        assertEquals(64, load(write(BASE + "queue.max=64\n", "rw-------"), ENV).queueMaxMb());
+        for (String bad : List.of("8M", "x", "-1")) {
+            assertTrue(failure(BASE + "queue.max=" + bad + "\n", "rw-------", ENV).contains("queue.max"), bad);
+        }
+    }
 }

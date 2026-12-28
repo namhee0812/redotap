@@ -197,6 +197,14 @@ public final class Main {
             err.println("error: " + e.getMessage());
             return Outcome.EXIT_USAGE;
         }
+        if (!config.groups().isEmpty()) {
+            int cores = Runtime.getRuntime().availableProcessors();
+            if (config.groupsMax() > cores) {
+                err.println("groups.max " + config.groupsMax() + " is above the " + cores + " processors of this host");
+            }
+            err.println("error: " + config.groups().size() + " groups are set but this build serves one connector only");
+            return Outcome.EXIT_ERROR;
+        }
         try {
             // 최소 보충 로깅이 없으면 여러 조각으로 기록된 행을 묶을 수 없다.
             try (Connection conn = DriverManager.getConnection(config.dbUrl(), config.dbUser(), config.dbPassword())) {

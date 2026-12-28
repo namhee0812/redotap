@@ -12,8 +12,10 @@ import java.util.List;
 import java.util.regex.Pattern;
 import java.util.regex.Matcher;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Function;
 
 /**
@@ -27,10 +29,28 @@ import java.util.function.Function;
  * @param memoryMaxMb 힙의 상한(MB). 실행 스크립트가 이 값으로 JVM 을 띄운다
  * @param memorySwapMb 열린 트랜잭션이 메모리에서 이만큼(MB)을 넘으면 디스크로 내린다. 0 이면 힙 상한에서 정한다
  * @param swapPath 내린 연산을 두는 디렉토리
+ * @param groups 커넥터마다 따로 보낼 테이블 묶음. 이름 순이다. 비어 있으면 커넥터 하나에 전부 보낸다
+ * @param groupsMax 둘 수 있는 그룹 수. 그룹이 없으면 0 일 수 있다
+ * @param heartbeatTable 모든 그룹에 보내는 테이블("소유자.테이블"). 없으면 null
+ * @param queueMaxMb 그룹 하나가 아직 보내지 못한 것을 이만큼(MB)까지 들고 있는다. 0 이면 정하지 않은 것이다
  */
 public record ServeConfig(int port, Path checkpointFile, String dbUrl, String dbUser, String dbPassword,
         List<String> owners, List<String> tables, long pollIntervalMillis, int memoryMaxMb, int memorySwapMb,
-        Path swapPath) {
+        Path swapPath, List<Group> groups, int groupsMax, String heartbeatTable, int queueMaxMb) {
+
+    /**
+     * 커넥터 하나가 받는 테이블 묶음.
+     *
+     * @param name 커넥터가 접속할 때 대는 이름
+     * @param tables "소유자.테이블" 들
+     */
+    public record Group(String name, List<String> tables) {
+    }
+
+    private static final String GROUP_PREFIX = "group.";
+    private static final Pattern GROUP_NAME = Pattern.compile("[A-Za-z0-9_-]+");
+    private static final int MAX_GROUPS = 1024;
+    private static final int MIN_QUEUE_MB = 16;
 
     public static final long DEFAULT_POLL_INTERVAL_MILLIS = 50;
     public static final int DEFAULT_MEMORY_MAX_MB = 512;
@@ -43,7 +63,8 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
     public static final String PASSWORD_ENV = "REDOTAP_DB_PASSWORD";
 
     private static final Set<String> KEYS = Set.of("port", "checkpoint.file", "db.url", "db.user",
-            "db.password", "owners", "tables", "poll.interval.ms", "memory.max", "memory.swap", "swap.path");
+            "db.password", "owners", "tables", "poll.interval.ms", "memory.max", "memory.swap", "swap.path", "groups.max",
+            "heartbeat.table", "queue.max");
 
     /** 설정이 잘못됐을 때. 메시지는 그대로 사용자에게 보여 준다. */
     public static final class InvalidConfigException extends Exception {
@@ -64,7 +85,7 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
             p.load(in);
         }
         for (String key : p.stringPropertyNames()) {
-            if (!KEYS.contains(key)) {
+            if (!KEYS.contains(key) && !key.startsWith(GROUP_PREFIX)) {
                 throw new InvalidConfigException("unknown key in " + file + ": " + key);
             }
         }
@@ -81,13 +102,50 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
         List<String> tables = list(p, "tables");
         List<String> owners = list(p, "owners");
         for (String table : tables) {
-            int dot = table.indexOf('.');
-            if (dot <= 0 || dot == table.length() - 1 || table.indexOf('.', dot + 1) >= 0) {
-                throw new InvalidConfigException("tables in " + file + " has an entry that is not OWNER.TABLE: " + table);
+            addOwner(owners, "tables", table, file);
+        }
+        List<Group> groups = groups(p, file, owners);
+        if (!groups.isEmpty() && !tables.isEmpty()) {
+            throw new InvalidConfigException("both tables and " + GROUP_PREFIX + groups.get(0).name() + " in " + file
+                    + ": use one of them");
+        }
+        int groupsMax = 0;
+        String groupsMaxText = p.getProperty("groups.max", "").trim();
+        if (!groupsMaxText.isEmpty()) {
+            try {
+                groupsMax = Integer.parseInt(groupsMaxText);
+            } catch (NumberFormatException e) {
+                throw new InvalidConfigException("groups.max in " + file + " is not a number");
             }
-            if (!owners.contains(table.substring(0, dot))) {
-                owners.add(table.substring(0, dot));
+            if (groupsMax < 1 || groupsMax > MAX_GROUPS) {
+                throw new InvalidConfigException("groups.max in " + file + " is out of range: " + groupsMax);
             }
+        } else if (!groups.isEmpty()) {
+            throw new InvalidConfigException("missing groups.max in " + file);
+        }
+        if (groups.size() > groupsMax) {
+            throw new InvalidConfigException(groups.size() + " groups in " + file + " but groups.max is " + groupsMax);
+        }
+        String heartbeat = p.getProperty("heartbeat.table", "").trim();
+        if (heartbeat.isEmpty()) {
+            heartbeat = null;
+        } else {
+            if (groups.isEmpty()) {
+                throw new InvalidConfigException("heartbeat.table in " + file + " is used only with " + GROUP_PREFIX
+                        + "NAME: without groups add the table to tables");
+            }
+            addOwner(owners, "heartbeat.table", heartbeat, file);
+            for (Group group : groups) {
+                if (group.tables().contains(heartbeat)) {
+                    throw new InvalidConfigException("table " + heartbeat + " is heartbeat.table and is also in group "
+                            + group.name());
+                }
+            }
+        }
+        int queueMb = 0;
+        String queueText = p.getProperty("queue.max", "").trim();
+        if (!queueText.isEmpty()) {
+            queueMb = megabytes("queue.max", queueText, file, MIN_QUEUE_MB, MAX_MEMORY_MB);
         }
         if (owners.isEmpty()) {
             throw new InvalidConfigException("no owners and no tables in " + file);
@@ -124,7 +182,53 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
             checkPrivate(file);
         }
         return new ServeConfig(port, base.resolve(required(p, file, "checkpoint.file")), required(p, file, "db.url"),
-                required(p, file, "db.user"), password, owners, tables, poll, memory, swapMb, swapPath);
+                required(p, file, "db.user"), password, owners, tables, poll, memory, swapMb, swapPath,
+                groups, groupsMax, heartbeat, queueMb);
+    }
+
+    /** "group.이름" 줄들을 이름 순으로 읽는다. 한 테이블은 한 그룹에만 들 수 있다. 테이블의 소유자를 owners 에 더한다. */
+    private static List<Group> groups(Properties p, Path file, List<String> owners) throws InvalidConfigException {
+        Map<String, List<String>> byName = new TreeMap<>();
+        for (String key : p.stringPropertyNames()) {
+            if (key.startsWith(GROUP_PREFIX)) {
+                String name = key.substring(GROUP_PREFIX.length());
+                if (!GROUP_NAME.matcher(name).matches()) {
+                    throw new InvalidConfigException("group name in " + file
+                            + " must be letters, digits, _ or -: " + key);
+                }
+                byName.put(name, list(p, key));
+            }
+        }
+        List<Group> groups = new ArrayList<>();
+        Map<String, String> groupOf = new TreeMap<>();
+        for (Map.Entry<String, List<String>> entry : byName.entrySet()) {
+            String name = entry.getKey();
+            if (entry.getValue().isEmpty()) {
+                throw new InvalidConfigException("group " + name + " in " + file + " has no tables");
+            }
+            for (String table : entry.getValue()) {
+                addOwner(owners, GROUP_PREFIX + name, table, file);
+                String other = groupOf.put(table, name);
+                if (other != null) {
+                    throw new InvalidConfigException("table " + table + " is in both group " + other + " and group "
+                            + name);
+                }
+            }
+            groups.add(new Group(name, List.copyOf(entry.getValue())));
+        }
+        return groups;
+    }
+
+    /** "소유자.테이블" 꼴인지 보고 그 소유자가 owners 에 없으면 더한다. */
+    private static void addOwner(List<String> owners, String key, String table, Path file)
+            throws InvalidConfigException {
+        int dot = table.indexOf('.');
+        if (dot <= 0 || dot == table.length() - 1 || table.indexOf('.', dot + 1) >= 0) {
+            throw new InvalidConfigException(key + " in " + file + " has an entry that is not OWNER.TABLE: " + table);
+        }
+        if (!owners.contains(table.substring(0, dot))) {
+            owners.add(table.substring(0, dot));
+        }
     }
 
     /** "512", "512M", "512MB", "2G", "2GB" 를 MB 로 바꾼다. 단위가 없으면 MB 다. 대소문자는 가리지 않는다. */
