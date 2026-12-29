@@ -22,6 +22,8 @@ public final class AsmAccess implements AutoCloseable {
 
     // 읽은 내용을 RAW 하나로 받는다. 이보다 길게 청하면 ASM 이 내부 오류를 낸다.
     private static final int MAX_READ_BYTES = 32767;
+    // 한 번 다녀올 때 같이 보내는 read 호출 수. 같은 서버에서는 이보다 늘려도 빨라지지 않았다.
+    private static final int READS_PER_TRIP = 4;
     // ORA-15173: 디렉토리에 그 이름이 없다. ORA-15056 에 딸려 온다.
     private static final String NOT_FOUND = "ORA-15173";
 
@@ -206,30 +208,47 @@ public final class AsmAccess implements AutoCloseable {
                 long left = Math.min(dst.remaining() / blockSize, endBlock() - block);
                 int perCall = MAX_READ_BYTES / blockSize;
                 int total = 0;
-                try (CallableStatement st = owner.prepareCall("{call dbms_diskgroup.read(?, ?, ?, ?)}")) {
-                    st.registerOutParameter(3, Types.NUMERIC);
-                    st.registerOutParameter(4, Types.VARBINARY);
+                try (CallableStatement many = left >= (long) perCall * READS_PER_TRIP ? prepare(READS_PER_TRIP) : null;
+                        CallableStatement one = prepare(1)) {
                     while (left > 0) {
+                        // 가득 찬 호출 여러 개가 남았으면 한 번 다녀올 때 같이 보낸다.
+                        boolean together = many != null && left >= (long) perCall * READS_PER_TRIP;
+                        CallableStatement st = together ? many : one;
+                        int reads = together ? READS_PER_TRIP : 1;
                         int count = (int) Math.min(perCall, left);
-                        st.setLong(1, handle);
-                        st.setLong(2, block);
-                        st.setInt(3, count * blockSize);
-                        st.execute();
-                        byte[] bytes = st.getBytes(4);
-                        if (bytes == null || bytes.length != count * blockSize) {
-                            throw new IOException("cannot read " + name + " from ASM: asked " + count * blockSize
-                                    + " bytes at block " + block + ", got " + (bytes == null ? 0 : bytes.length));
+                        for (int i = 0; i < reads; i++) {
+                            st.setLong(i * 4 + 1, handle);
+                            st.setLong(i * 4 + 2, block + (long) i * count);
+                            st.setInt(i * 4 + 3, count * blockSize);
                         }
-                        dst.put(bytes);
-                        total += bytes.length;
-                        block += count;
-                        left -= count;
+                        st.execute();
+                        for (int i = 0; i < reads; i++) {
+                            byte[] bytes = st.getBytes(i * 4 + 4);
+                            if (bytes == null || bytes.length != count * blockSize) {
+                                throw new IOException("cannot read " + name + " from ASM: asked " + count * blockSize
+                                        + " bytes at block " + block + ", got " + (bytes == null ? 0 : bytes.length));
+                            }
+                            dst.put(bytes);
+                            total += bytes.length;
+                            block += count;
+                            left -= count;
+                        }
                     }
                 } catch (SQLException e) {
                     throw failed(name, e);
                 }
                 return total;
             }
+        }
+
+        /** read 호출 reads 개를 한 번에 보내는 문장. 호출마다 인자 4개가 차례로 놓인다. */
+        private CallableStatement prepare(int reads) throws SQLException {
+            CallableStatement st = owner.prepareCall("begin " + "dbms_diskgroup.read(?, ?, ?, ?); ".repeat(reads) + "end;");
+            for (int i = 0; i < reads; i++) {
+                st.registerOutParameter(i * 4 + 3, Types.NUMERIC);
+                st.registerOutParameter(i * 4 + 4, Types.VARBINARY);
+            }
+            return st;
         }
 
         /** 닫지 않는다. 같은 이름을 다시 열 때 쓰도록 둔다. */

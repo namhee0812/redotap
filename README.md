@@ -94,6 +94,7 @@ GRANT SYSDBA TO redotap;
 - 설정에 `asm.url`, `asm.user`, `asm.password` 를 적는다. 서비스 이름은 `+ASM` 이다 (`lsnrctl status` 로 확인한다).
 - 온라인 로그가 ASM 에 있는데 이 설정이 없으면 기동하지 않는다 (`online logs are in ASM and asm.url is not set`).
 - 읽기만 한다. 부르는 것은 `DBMS_DISKGROUP` 의 `GETFILEATTR`, `OPEN`(읽기), `READ`, `CLOSE` 넷이다.
+- 읽기 호출 하나는 63블록까지다. 읽을 것이 많이 남았으면 호출 4개를 한 번에 보낸다.
 - redo 를 읽는 스레드마다 ASM 접속을 하나 쓴다. 그룹이 없으면 하나, 그룹이 있으면 따라잡는 동안 그룹마다 하나가 더 생긴다.
 - 로그 그룹에 멤버가 여럿이면 `V$LOGFILE` 이 주는 이름 순서로 첫 멤버를 읽고, 열 수 없으면 다음 멤버를 읽는다.
 
