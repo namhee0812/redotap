@@ -7,7 +7,7 @@ import java.nio.ByteBuffer;
  * redo 파일의 블록을 앞에서부터 하나씩 검사해 내준다.
  * 유효하지 않은 블록이나 범위의 끝을 만나면 멈추고, 멈춘 이유를 알려준다.
  */
-public final class BlockCursor {
+public final class BlockCursor implements AutoCloseable {
 
     private static final int CHUNK_BYTES = 1 << 20;
     // 쓰이고 있는 로그의 끝에서는 읽을 것이 거의 없다. 작게 읽기 시작해 블록이 이어지는 동안 늘린다.
@@ -23,6 +23,8 @@ public final class BlockCursor {
     private int bufBlocks;
     private int bufIndex;
     private int fillBytes;
+    private boolean lastFillFull;
+    private ReadAhead ahead;
     private int currentOffset = -1;
     private BlockStatus stopStatus;
     private boolean shortRead;
@@ -44,10 +46,7 @@ public final class BlockCursor {
             return false;
         }
         if (bufIndex >= bufBlocks) {
-            buf.clear();
-            buf.limit((int) Math.min((long) fillBytes, (limitBlock - nextBlock) * blockSize));
-            fillBytes = Math.min(buf.capacity(), fillBytes * 2);
-            bufBlocks = source.read(nextBlock, buf) / blockSize;
+            bufBlocks = fill() / blockSize;
             bufIndex = 0;
             if (bufBlocks == 0) {
                 shortRead = true;
@@ -64,6 +63,36 @@ public final class BlockCursor {
         bufIndex++;
         nextBlock++;
         return true;
+    }
+
+    /**
+     * nextBlock 부터 버퍼를 채우고 채운 바이트 수를 돌려준다. 가장 큰 크기로 가득 채워 읽는 일이 이어지면
+     * 그 뒤는 다른 스레드가 앞서 읽어 둔 것을 받는다.
+     */
+    private int fill() throws IOException {
+        long left = (limitBlock - nextBlock) * blockSize;
+        if (ahead == null && lastFillFull && fillBytes == buf.capacity() && left > buf.capacity()) {
+            ahead = new ReadAhead(source, nextBlock, limitBlock, buf.capacity());
+        }
+        if (ahead != null) {
+            return ahead.next(buf);
+        }
+        buf.clear();
+        int want = (int) Math.min((long) fillBytes, left);
+        buf.limit(want);
+        int got = source.read(nextBlock, buf);
+        lastFillFull = got == want && want == buf.capacity();
+        fillBytes = Math.min(buf.capacity(), fillBytes * 2);
+        return got;
+    }
+
+    /** 앞서 읽던 스레드가 있으면 멈춘다. 이 뒤로는 next() 를 부르지 않는다. */
+    @Override
+    public void close() {
+        if (ahead != null) {
+            ahead.close();
+            ahead = null;
+        }
     }
 
     /** 현재 블록이 들어 있는 버퍼. 다음 next() 호출 전까지만 유효하다. 위치와 한계를 바꾸지 않고 절대 위치로 읽는다. */

@@ -93,6 +93,46 @@ class RedoFileTest {
     }
 
     @Test
+    void aLongFileIsReadAheadAndGivesEveryBlockInOrder() throws Exception {
+        // 앞서 읽기는 1MB 를 가득 채워 읽은 뒤에 시작한다. 그보다 훨씬 긴 파일을 쓴다.
+        int blocks = 20_000;
+        ByteBuffer f = newFile(blocks, blocks, 10271156L);
+        for (long b = 2; b < blocks; b++) {
+            putBlock(f, b, SEQ);
+        }
+        try (RedoFile file = RedoFile.open(write(f, "long")); RedoFile other = RedoFile.open(withoutBlock0(f, blocks))) {
+            for (RedoFile each : new RedoFile[] {file, other}) {
+                BlockCursor cursor = each.cursor(RedoFile.FIRST_DATA_BLOCK);
+                long expected = RedoFile.FIRST_DATA_BLOCK;
+                while (cursor.next()) {
+                    assertEquals(expected, cursor.block());
+                    assertEquals(expected, RedoBlocks.blockNumber(cursor.buffer(), cursor.offset()));
+                    expected++;
+                }
+                assertEquals(blocks, expected);
+                assertNull(cursor.stopStatus());
+                assertFalse(cursor.shortRead());
+            }
+        }
+    }
+
+    @Test
+    void readingAheadStopsAtTheFirstInvalidBlock() throws Exception {
+        int blocks = 20_000;
+        int bad = 15_001;
+        ByteBuffer f = newFile(blocks, RedoFileHeader.USED_BLOCKS_UNKNOWN, Scn.NONE);
+        for (long b = 2; b < bad; b++) {
+            putBlock(f, b, SEQ);
+        }
+        try (RedoFile file = RedoFile.open(write(f, "online"))) {
+            RedoFile.ScanResult r = file.scan();
+            assertEquals(bad, r.stopBlock());
+            assertEquals(bad - RedoFile.FIRST_DATA_BLOCK, r.validBlocks());
+            assertFalse(r.complete());
+        }
+    }
+
+    @Test
     void headerFields() throws Exception {
         ByteBuffer f = newFile(6, 6, 10271156L);
         for (long b = 2; b < 6; b++) {

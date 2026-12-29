@@ -4,6 +4,8 @@ import io.redotap.common.RedoFormatException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 /** redo 로그 파일 하나. 읽기 전용으로 열고 헤더와 블록을 읽는다. */
 public final class RedoFile implements AutoCloseable {
@@ -13,6 +15,7 @@ public final class RedoFile implements AutoCloseable {
 
     private final BlockSource source;
     private final RedoFileHeader header;
+    private final List<BlockCursor> cursors = new ArrayList<>();
 
     private RedoFile(BlockSource source, RedoFileHeader header) {
         this.source = source;
@@ -69,11 +72,16 @@ public final class RedoFile implements AutoCloseable {
      */
     public BlockCursor cursor(long startBlock) throws IOException {
         long limit = header.usedBlocksKnown() ? header.usedBlocks() : source.endBlock();
-        return new BlockCursor(source, header, startBlock, limit);
+        BlockCursor cursor = new BlockCursor(source, header, startBlock, limit);
+        cursors.add(cursor);
+        return cursor;
     }
 
     @Override
     public void close() throws IOException {
+        for (BlockCursor cursor : cursors) {
+            cursor.close();
+        }
         source.close();
     }
 
