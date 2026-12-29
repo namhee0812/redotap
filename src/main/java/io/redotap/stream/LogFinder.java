@@ -26,4 +26,8 @@ public interface LogFinder {
     default RedoFile open(Path path) throws IOException, RedoFormatException {
         return RedoFile.open(path);
     }
+
+    /** 읽기를 멈출 때 부른다. open 이 붙잡고 있는 것이 있으면 놓는다. */
+    default void release() {
+    }
 }

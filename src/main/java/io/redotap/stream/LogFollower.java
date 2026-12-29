@@ -49,6 +49,14 @@ final class LogFollower {
 
     /** sequence 의 로그부터 읽는다. handler 가 끝내라고 하면 돌아오고, 스레드가 인터럽트되면 InterruptedException 이다. */
     void follow(long sequence, Handler handler) throws IOException, RedoFormatException, SQLException, InterruptedException {
+        try {
+            read(sequence, handler);
+        } finally {
+            finder.release();
+        }
+    }
+
+    private void read(long sequence, Handler handler) throws IOException, RedoFormatException, SQLException, InterruptedException {
         long block = RedoFile.FIRST_DATA_BLOCK;
         Path path = null;
         boolean opened = false;

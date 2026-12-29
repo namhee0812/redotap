@@ -59,6 +59,13 @@ public final class DbLogFinder implements LogFinder {
         return RedoFile.open(asm.open(name));
     }
 
+    @Override
+    public void release() {
+        if (asm != null) {
+            asm.close();
+        }
+    }
+
     /** ASM 에 있는 온라인 로그 멤버 수. */
     public long asmMembers() throws SQLException {
         try (Connection conn = DriverManager.getConnection(url, user, password);

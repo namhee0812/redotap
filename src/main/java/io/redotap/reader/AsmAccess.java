@@ -14,6 +14,8 @@ import java.util.Properties;
 
 /**
  * ASM 인스턴스에 접속해 그 안의 redo 로그를 읽는다. 접속 하나를 계속 쓰고, 오류가 나면 버린 뒤 다음에 다시 접속한다.
+ * 마지막으로 연 로그는 닫지 않고 두었다가 같은 이름을 다시 열 때 그대로 쓴다. 쓰이고 있는 로그의 끝을 되풀이해 볼 때
+ * 여닫는 호출을 없애려는 것이다. 다른 이름을 열거나 {@link #close()} 를 부르면 닫는다.
  * 한 번에 한 스레드만 쓴다.
  */
 public final class AsmAccess implements AutoCloseable {
@@ -26,6 +28,7 @@ public final class AsmAccess implements AutoCloseable {
     private final String url;
     private final Properties login = new Properties();
     private Connection conn;
+    private Source kept;
 
     public AsmAccess(String url, String user, String password) {
         this.url = url;
@@ -46,8 +49,12 @@ public final class AsmAccess implements AutoCloseable {
 
     /** name 의 로그를 읽기로 연다. 그 이름이 없으면 NoSuchFileException. */
     public synchronized BlockSource open(String name) throws IOException, RedoFormatException {
+        if (kept != null && kept.owner == conn && kept.name.equals(name)) {
+            return kept;
+        }
         try {
             Connection c = connection();
+            release();
             long type;
             long blocks;
             int blockSize;
@@ -82,9 +89,11 @@ public final class AsmAccess implements AutoCloseable {
                     throw new RedoFormatException("file is too short: " + name + " (" + blocks + " blocks)");
                 }
                 source.byteOrder = RedoFileHeader.byteOrderOfBlock1(block1);
+                kept = source;
                 return source;
             } catch (IOException | RedoFormatException | RuntimeException e) {
-                source.close();
+                kept = source;
+                release();
                 throw e;
             }
         } catch (SQLException e) {
@@ -92,9 +101,26 @@ public final class AsmAccess implements AutoCloseable {
         }
     }
 
+    /** 열어 둔 로그를 닫고 접속을 끊는다. 다음에 열 때 다시 접속한다. */
     @Override
     public synchronized void close() {
+        release();
         drop();
+    }
+
+    /** 열어 둔 로그를 닫는다. */
+    private void release() {
+        Source source = kept;
+        kept = null;
+        if (source == null || source.owner != conn || conn == null) {
+            return;
+        }
+        try (CallableStatement st = conn.prepareCall("{call dbms_diskgroup.close(?)}")) {
+            st.setLong(1, source.handle);
+            st.execute();
+        } catch (SQLException e) {
+            drop();
+        }
     }
 
     private Connection connection() throws SQLException {
@@ -113,6 +139,7 @@ public final class AsmAccess implements AutoCloseable {
             }
             conn = null;
         }
+        kept = null;
     }
 
     /** 이름이 없다는 오류가 아니면 접속을 버린다. 핸들은 접속과 함께 사라진다. */
@@ -205,19 +232,9 @@ public final class AsmAccess implements AutoCloseable {
             }
         }
 
+        /** 닫지 않는다. 같은 이름을 다시 열 때 쓰도록 둔다. */
         @Override
         public void close() {
-            synchronized (AsmAccess.this) {
-                if (conn != owner) {
-                    return;
-                }
-                try (CallableStatement st = owner.prepareCall("{call dbms_diskgroup.close(?)}")) {
-                    st.setLong(1, handle);
-                    st.execute();
-                } catch (SQLException e) {
-                    drop();
-                }
-            }
         }
     }
 }

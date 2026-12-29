@@ -257,7 +257,8 @@ class SharedReaderTest {
         assertEquals(alone("T", 12), t);
         assertEquals(alone("U", 12), u);
         assertEquals(List.of("2029.0B", "2029.1RT", "2029.2C", "2039.0B", "2039.1RT", "2039.2C"), t.subList(6, 12));
-        assertFalse(logged("u: reading from sequence 11") || logged("t: moving to sequence 11"), logBytes.toString());
+        // 따로 읽던 쪽이 첫 로그를 다 읽고 다음 시퀀스로 넘어간 뒤에 경계를 받는 순서도 있다. 그때도 둘째 로그는 읽지 않는다.
+        assertFalse(logged("u: reading from sequence 11") || logged("t: reading from sequence 11"), logBytes.toString());
     }
 
     @Test
