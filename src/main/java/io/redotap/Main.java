@@ -306,7 +306,7 @@ public final class Main {
 
     private static void printHeader(RedoFile file, PrintStream out) {
         RedoFileHeader h = file.header();
-        out.println("file            " + file.path());
+        out.println("file            " + file.name());
         out.println("block_size      " + h.blockSize());
         out.println("block_count     " + h.blockCount());
         out.println("byte_order      " + h.byteOrder());

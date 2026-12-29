@@ -101,11 +101,23 @@ public record RedoFileHeader(
         return size;
     }
 
-    /** 블록 0 과 블록 1 의 내용으로 헤더를 만든다. 두 버퍼는 각각 블록 하나를 0 번 위치부터 담고 있어야 한다. */
-    static RedoFileHeader parse(ByteBuffer block0, ByteBuffer block1) throws RedoFormatException {
-        ByteOrder order = probeByteOrder(block0);
-        int blockSize = probeBlockSize(block0, order);
-        ByteBuffer b0 = block0.duplicate().order(order);
+    /** 파일 맨 앞 바이트에서 블록 수를 읽는다. */
+    static long probeBlockCount(ByteBuffer block0, ByteOrder order) {
+        return u32(block0.duplicate().order(order), F_BLOCK_COUNT);
+    }
+
+    /** 블록 1 의 블록 번호 자리로 바이트 순서를 판정한다. 블록 0 을 읽을 수 없는 곳에서 쓴다. */
+    static ByteOrder byteOrderOfBlock1(ByteBuffer block1) throws RedoFormatException {
+        for (ByteOrder order : new ByteOrder[] {ByteOrder.LITTLE_ENDIAN, ByteOrder.BIG_ENDIAN}) {
+            if (RedoBlocks.blockNumber(block1.duplicate().order(order), 0) == 1) {
+                return order;
+            }
+        }
+        throw new RedoFormatException("redo header block number is not 1 in either byte order");
+    }
+
+    /** 파일 헤더에서 얻는 세 값과 블록 1 의 내용으로 헤더를 만든다. */
+    static RedoFileHeader parse(int blockSize, long blockCount, ByteOrder order, ByteBuffer block1) throws RedoFormatException {
         ByteBuffer b1 = block1.duplicate().order(order);
 
         if (b1.get(0) != 0x01 || !RedoBlocks.isKnownPlatformByte(b1.get(1))) {
@@ -126,7 +138,7 @@ public record RedoFileHeader(
 
         return new RedoFileHeader(
                 blockSize,
-                u32(b0, F_BLOCK_COUNT),
+                blockCount,
                 order,
                 RedoBlocks.sequence(b1, 0),
                 version,

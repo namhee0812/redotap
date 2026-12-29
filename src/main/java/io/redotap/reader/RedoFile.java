@@ -3,10 +3,7 @@ package io.redotap.reader;
 import io.redotap.common.RedoFormatException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 
 /** redo 로그 파일 하나. 읽기 전용으로 열고 헤더와 블록을 읽는다. */
 public final class RedoFile implements AutoCloseable {
@@ -14,38 +11,38 @@ public final class RedoFile implements AutoCloseable {
     /** 데이터가 시작하는 블록 번호. 블록 0 과 1 은 헤더다. */
     public static final long FIRST_DATA_BLOCK = 2;
 
-    private final Path path;
-    private final FileChannel channel;
+    private final BlockSource source;
     private final RedoFileHeader header;
 
-    private RedoFile(Path path, FileChannel channel, RedoFileHeader header) {
-        this.path = path;
-        this.channel = channel;
+    private RedoFile(BlockSource source, RedoFileHeader header) {
+        this.source = source;
         this.header = header;
     }
 
     /** 파일을 열고 헤더를 읽는다. */
     public static RedoFile open(Path path) throws IOException, RedoFormatException {
-        FileChannel channel = FileChannel.open(path, StandardOpenOption.READ);
-        try {
-            ByteBuffer probe = ByteBuffer.allocate(RedoFileHeader.PROBE_SIZE);
-            readFully(channel, probe, 0, path);
-            ByteOrder order = RedoFileHeader.probeByteOrder(probe);
-            int blockSize = RedoFileHeader.probeBlockSize(probe, order);
+        return open(FileBlockSource.open(path));
+    }
 
-            ByteBuffer block0 = ByteBuffer.allocate(blockSize);
-            ByteBuffer block1 = ByteBuffer.allocate(blockSize);
-            readFully(channel, block0, 0, path);
-            readFully(channel, block1, blockSize, path);
-            return new RedoFile(path, channel, RedoFileHeader.parse(block0, block1));
+    /** source 의 헤더를 읽는다. 실패하면 source 를 닫는다. */
+    public static RedoFile open(BlockSource source) throws IOException, RedoFormatException {
+        try {
+            ByteBuffer block1 = ByteBuffer.allocate(source.blockSize());
+            int got = source.read(1, block1);
+            if (got < source.blockSize()) {
+                throw new RedoFormatException("file is too short: " + source.name() + " (need " + source.blockSize()
+                        + " bytes at block 1, got " + got + ")");
+            }
+            return new RedoFile(source, RedoFileHeader.parse(source.blockSize(), source.blockCount(), source.byteOrder(), block1));
         } catch (IOException | RedoFormatException | RuntimeException e) {
-            channel.close();
+            source.close();
             throw e;
         }
     }
 
-    public Path path() {
-        return path;
+    /** 파일 경로나 ASM 안의 이름. */
+    public String name() {
+        return source.name();
     }
 
     public RedoFileHeader header() {
@@ -71,14 +68,13 @@ public final class RedoFile implements AutoCloseable {
      * 쓰인 블록 수가 헤더에 있으면 거기까지, 없으면 지금 파일에 있는 블록 끝까지가 범위다.
      */
     public BlockCursor cursor(long startBlock) throws IOException {
-        long fileBlocks = channel.size() / header.blockSize();
-        long limit = header.usedBlocksKnown() ? header.usedBlocks() : fileBlocks;
-        return new BlockCursor(channel, header, startBlock, limit);
+        long limit = header.usedBlocksKnown() ? header.usedBlocks() : source.endBlock();
+        return new BlockCursor(source, header, startBlock, limit);
     }
 
     @Override
     public void close() throws IOException {
-        channel.close();
+        source.close();
     }
 
     /**
@@ -95,26 +91,5 @@ public final class RedoFile implements AutoCloseable {
         public boolean complete() {
             return stopStatus == null && !shortRead;
         }
-    }
-
-    private static void readFully(FileChannel channel, ByteBuffer dst, long position, Path path) throws IOException, RedoFormatException {
-        int want = dst.remaining();
-        int got = readAvailable(channel, dst, position);
-        if (got < want) {
-            throw new RedoFormatException("file is too short: " + path + " (need " + want + " bytes at offset " + position + ", got " + got + ")");
-        }
-    }
-
-    /** dst 가 찰 때까지 또는 파일 끝까지 읽고, 읽은 바이트 수를 돌려준다. */
-    static int readAvailable(FileChannel channel, ByteBuffer dst, long position) throws IOException {
-        int total = 0;
-        while (dst.hasRemaining()) {
-            int n = channel.read(dst, position + total);
-            if (n < 0) {
-                break;
-            }
-            total += n;
-        }
-        return total;
     }
 }

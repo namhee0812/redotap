@@ -2,7 +2,6 @@ package io.redotap.reader;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 
 /**
  * redo 파일의 블록을 앞에서부터 하나씩 검사해 내준다.
@@ -11,8 +10,10 @@ import java.nio.channels.FileChannel;
 public final class BlockCursor {
 
     private static final int CHUNK_BYTES = 1 << 20;
+    // 쓰이고 있는 로그의 끝에서는 읽을 것이 거의 없다. 작게 읽기 시작해 블록이 이어지는 동안 늘린다.
+    private static final int FIRST_FILL_BYTES = 16 << 10;
 
-    private final FileChannel channel;
+    private final BlockSource source;
     private final int blockSize;
     private final long sequence;
     private final long limitBlock;
@@ -21,17 +22,19 @@ public final class BlockCursor {
     private long nextBlock;
     private int bufBlocks;
     private int bufIndex;
+    private int fillBytes;
     private int currentOffset = -1;
     private BlockStatus stopStatus;
     private boolean shortRead;
 
-    BlockCursor(FileChannel channel, RedoFileHeader header, long startBlock, long limitBlock) {
-        this.channel = channel;
+    BlockCursor(BlockSource source, RedoFileHeader header, long startBlock, long limitBlock) {
+        this.source = source;
         this.blockSize = header.blockSize();
         this.sequence = header.sequence();
         this.limitBlock = limitBlock;
         this.nextBlock = startBlock;
         this.buf = ByteBuffer.allocate(CHUNK_BYTES - CHUNK_BYTES % blockSize).order(header.byteOrder());
+        this.fillBytes = FIRST_FILL_BYTES - FIRST_FILL_BYTES % blockSize;
     }
 
     /** 다음 블록으로 간다. 유효한 블록이 있으면 true. 한 번 false 를 내면 계속 false 다. */
@@ -42,8 +45,9 @@ public final class BlockCursor {
         }
         if (bufIndex >= bufBlocks) {
             buf.clear();
-            buf.limit((int) Math.min((long) buf.capacity(), (limitBlock - nextBlock) * blockSize));
-            bufBlocks = RedoFile.readAvailable(channel, buf, nextBlock * blockSize) / blockSize;
+            buf.limit((int) Math.min((long) fillBytes, (limitBlock - nextBlock) * blockSize));
+            fillBytes = Math.min(buf.capacity(), fillBytes * 2);
+            bufBlocks = source.read(nextBlock, buf) / blockSize;
             bufIndex = 0;
             if (bufBlocks == 0) {
                 shortRead = true;
