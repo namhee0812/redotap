@@ -12,9 +12,9 @@ Debezium Oracle 커넥터의 OpenLogReplicator 어댑터(`database.connection.ad
 |---|---|
 | 실행 | JDK 21 을 권한다 (17 이상이면 돈다). 실제 redo 검증은 Temurin 21.0.13 에서 한다. 2026-12-24 전까지의 검증은 Temurin 17.0.21 에서 했다. 그 밖의 라이브러리는 필요 없다 (Oracle JDBC 는 jar 안에 들어 있다) |
 | 빌드 | JDK 17 이상 (jar 는 Java 17 대상으로 만든다. 17 과 21 어느 쪽에서도 돈다), 인터넷 접속 (Maven 이 의존성을 받는다). Maven 은 `mvnw` 가 받는다 |
-| 실행 위치 | redo 파일을 읽을 수 있는 곳. 지금은 Oracle 서버 위에서 redo 파일을 직접 연다 |
-| OS 계정 | redo 파일을 읽을 수 있는 계정 (보통 `oracle`). root 권한은 필요 없다 |
-| Oracle | 19c (19.20, 단일 인스턴스, 파일 시스템, 리틀 엔디안) 에서만 확인했다 |
+| 실행 위치 | Oracle 서버 위. 파일 시스템의 redo 는 파일로 직접 열고, ASM 의 redo 는 같은 서버의 ASM 인스턴스에 접속해 읽는다 |
+| OS 계정 | redo 파일을 읽을 수 있는 계정 (보통 `oracle`). root 권한은 필요 없다. redo 가 전부 ASM 에 있으면 파일 권한은 필요 없다 |
+| Oracle | 19c (19.20, 단일 인스턴스, 리틀 엔디안) 에서만 확인했다. redo 가 놓인 곳은 파일 시스템과 ASM (Grid 19.3, Oracle Restart) 둘 다 확인했다 |
 
 네이티브 코드가 없어 빌드한 jar 를 그대로 옮겨 쓴다. Oracle 서버에 컴파일러가 없어도 된다. JDK 는 압축을 풀어 두기만 하면 된다 (설치 권한 불필요).
 
@@ -79,6 +79,24 @@ OpenLogReplicator 용으로 권한을 준 계정이면 사전 테이블 권한�
 
 대상 테이블 자체에 대한 SELECT 권한은 redotap 에는 필요 없다 (Debezium 의 스냅샷에는 필요하다).
 
+### redo 가 ASM 에 있을 때
+
+온라인 로그나 아카이브 로그의 이름이 `+` 로 시작하면 (`V$LOGFILE.MEMBER`, `V$ARCHIVED_LOG.NAME`) 그 로그는 ASM 인스턴스를 거쳐 읽는다. DB 계정으로는 읽을 수 없고 ASM 쪽 계정이 따로 있어야 한다.
+
+- ASM 인스턴스에서 전용 계정을 만들고 SYSDBA 를 준다. ASM 의 비밀번호 파일에 등록된다.
+
+```sql
+-- Grid 환경에서 sqlplus / as sysasm
+CREATE USER redotap IDENTIFIED BY "비밀번호";
+GRANT SYSDBA TO redotap;
+```
+
+- 설정에 `asm.url`, `asm.user`, `asm.password` 를 적는다. 서비스 이름은 `+ASM` 이다 (`lsnrctl status` 로 확인한다).
+- 온라인 로그가 ASM 에 있는데 이 설정이 없으면 기동하지 않는다 (`online logs are in ASM and asm.url is not set`).
+- 읽기만 한다. 부르는 것은 `DBMS_DISKGROUP` 의 `GETFILEATTR`, `OPEN`(읽기), `READ`, `CLOSE` 넷이다.
+- redo 를 읽는 스레드마다 ASM 접속을 하나 쓴다. 그룹이 없으면 하나, 그룹이 있으면 따라잡는 동안 그룹마다 하나가 더 생긴다.
+- 로그 그룹에 멤버가 여럿이면 `V$LOGFILE` 이 주는 이름 순서로 첫 멤버를 읽고, 열 수 없으면 다음 멤버를 읽는다.
+
 ## 설정
 
 `redotap.conf` 는 `키=값` 줄로 된 파일이다. 모르는 키가 있으면 기동하지 않는다.
@@ -89,6 +107,9 @@ OpenLogReplicator 용으로 권한을 준 계정이면 사전 테이블 권한�
 | `db.url` | JDBC URL. 예: `jdbc:oracle:thin:@//localhost:1521/o19c` |
 | `db.user` | DB 계정 |
 | `db.password` | DB 비밀번호. 비우면 환경 변수 `REDOTAP_DB_PASSWORD` 에서 받는다. 환경 변수가 있으면 그쪽이 우선이다 |
+| `asm.url` | ASM 인스턴스의 JDBC 주소. 예 `jdbc:oracle:thin:@//localhost:1521/+ASM`. redo 가 ASM 에 있을 때만 적는다 |
+| `asm.user` | ASM 의 비밀번호 파일에 등록하고 SYSDBA 를 준 계정 |
+| `asm.password` | ASM 계정의 비밀번호. 비우면 환경 변수 `REDOTAP_ASM_PASSWORD` 에서 받는다. 환경 변수가 있으면 그쪽이 우선이다 |
 | `owners` | 내보낼 테이블의 소유자. 여럿이면 쉼표로 나눈다. `tables` 가 없으면 그 소유자의 테이블 전부가 대상이다. `tables` 가 있으면 생략해도 된다 |
 | `tables` | 내보낼 테이블. `소유자.테이블` 을 쉼표로 나눠 적는다 (이름은 사전에 저장된 대로, 보통 대문자). 있으면 이 테이블들만 보내고, 나머지 테이블의 변경은 redo 에서 읽을 때 버려 메모리에도 디스크에도 두지 않는다. 커넥터의 `table.include.list` 와 같은 목록을 적는다. 목록의 테이블이 사전에 없으면 로그에 알리고 계속한다 (나중에 만들어지면 그때부터 보낸다). 이름으로 고르므로 테이블 이름을 바꾸면 대상에서 빠진다 |
 | `group.<이름>` | 테이블을 묶어 커넥터 여러 개로 나눠 받을 때 쓴다. 묶음(그룹)마다 한 줄씩 `group.orders=APP.ORDERS,APP.ORDER_ITEMS` 처럼 적는다. 이름은 영문자, 숫자, `_`, `-`. 그 그룹을 받을 커넥터의 `openlogreplicator.source` 에 이 이름을 적는다. 테이블은 하나하나 적고, 한 테이블은 한 그룹에만 들 수 있다 (두 그룹에 있으면 기동하지 않는다). `tables` 와 같이 쓸 수 없다. 아래 "그룹으로 나눠 받기" 참고 |
@@ -153,7 +174,7 @@ OpenLogReplicator 와 다른 점:
 
 ### 진단 명령
 
-redo 파일 하나를 읽어 표준 출력으로 낸다. 서버 없이 동작을 확인할 때 쓴다. 이 명령들은 설정 파일을 읽지 않고, DB 비밀번호를 환경 변수 `REDOTAP_DB_PASSWORD` 로만 받는다.
+redo 파일 하나를 읽어 표준 출력으로 낸다. 서버 없이 동작을 확인할 때 쓴다. 이 명령들은 설정 파일을 읽지 않고, DB 비밀번호를 환경 변수 `REDOTAP_DB_PASSWORD` 로만 받는다. 이름이 `+` 로 시작하는 redo 는 ASM 에서 읽으며, 접속은 환경 변수 `REDOTAP_ASM_URL`, `REDOTAP_ASM_USER`, `REDOTAP_ASM_PASSWORD` 로 받는다.
 
 ```bash
 ./redotap header  <redo 파일>      # 파일 헤더
@@ -243,7 +264,8 @@ heartbeat.table=CDC.HEARTBEAT
 | 재기동·재접속 | 체크포인트의 자리부터 로그를 다시 읽는다. 받는 쪽이 오래 확인하지 않았으면 따라잡는 데 그만큼 걸린다. 대상 테이블에 변경이 없으면 확인도 없어서 그 자리가 앞으로 가지 않는다 (체크포인트 메시지가 들어가면 풀린다) |
 | 맨 처음을 오래된 위치에서 시작 | 사전을 그 로그의 첫 SCN 시점으로 읽는다 (플래시백 질의). undo 가 남아 있지 않으면 ORA-01555 로 시작하지 못한다. 한 번 시작한 뒤의 재기동은 저장한 사전을 쓰므로 해당 없다 |
 | 맨 처음 시작할 때 이미 열려 있던 트랜잭션 | 그때 열려 있는 가장 오래된 트랜잭션이 시작한 로그부터 읽어 통째로 잡는다. 그 로그가 지워졌거나 그 시점의 사전을 읽지 못하면 요청한 위치의 로그부터 읽고, 그보다 앞선 로그에서 시작한 트랜잭션은 통째로 빠진다 (로그에 `transactions that began before it are not captured` 로 적는다). 요청한 위치와 접속한 시점 사이에 끝난 트랜잭션 중 앞선 로그에서 시작한 것도 빠진다 |
-| RAC, ASM | 없다 |
+| RAC | 없다 |
+| ASM | 온라인 로그와 아카이브 로그가 ASM 에 있어도 읽는다. 파일 시스템의 로그와 섞여 있어도 된다 (이름이 `+` 로 시작하는 것만 ASM 에서 읽는다) |
 | LOB(CLOB, BLOB), LONG, 사용자 정의 타입, XMLTYPE | 그 컬럼의 값을 빼고 내보낸다 |
 | 압축 테이블, direct-path 로 들어간 데이터(CTAS, `INSERT /*+ APPEND */`) | 내보내지 않는다 |
 | 인덱스 구성 테이블, 임시 테이블, 중첩 테이블 | 대상에서 뺀다 |
@@ -256,7 +278,7 @@ heartbeat.table=CDC.HEARTBEAT
 | 최소 보충 로깅이 꺼진 DB | 서버가 기동하지 않는다 |
 | Oracle 19c 외의 버전, 빅 엔디안 플랫폼 | 확인하지 않았다 |
 
-성능 (2026-12-24, Oracle 4코어 8GB, Debezium 커넥터 하나, 30컬럼 테이블, JSON 무압축, 조건마다 1회 측정): 초당 약 1,800건이 계속 들어올 때 Kafka 까지의 지연 중앙값 0.79초, p99 1.44초. 쌓인 100만 건을 읽는 속도는 초당 약 35,000건이고 이때 한계는 Debezium 의 변환 스레드였다.
+성능 (2026-12-24, Oracle 4코어 8GB, Debezium 커넥터 하나, 30컬럼 테이블, JSON, 조건마다 1회 측정): 초당 약 1,800건이 계속 들어올 때 (무압축) Kafka 까지의 지연 중앙값 0.79초, p99 1.44초. 쌓인 100만 건을 읽는 속도는 (lz4 압축) 초당 약 35,000건이고 이때 한계는 Debezium 의 변환 스레드였다.
 
 ## 소스 구성
 

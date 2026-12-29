@@ -32,6 +32,66 @@ class RedoFileTest {
         return p;
     }
 
+    /** 블록 0 을 내주지 않는 원천. 블록 크기와 블록 수는 따로 알려 준다. */
+    private static BlockSource withoutBlock0(ByteBuffer f, long blockCount) throws Exception {
+        byte[] bytes = f.array();
+        ByteOrder order = RedoFileHeader.byteOrderOfBlock1(ByteBuffer.wrap(bytes, BS, BS).slice());
+        return new BlockSource() {
+            @Override
+            public String name() {
+                return "+DG/arc";
+            }
+
+            @Override
+            public int blockSize() {
+                return BS;
+            }
+
+            @Override
+            public long blockCount() {
+                return blockCount;
+            }
+
+            @Override
+            public ByteOrder byteOrder() {
+                return order;
+            }
+
+            @Override
+            public long endBlock() {
+                return bytes.length / BS;
+            }
+
+            @Override
+            public int read(long block, ByteBuffer dst) throws IOException {
+                if (block < 1) {
+                    throw new IOException("block 0 cannot be read");
+                }
+                int n = (int) Math.min(dst.remaining(), bytes.length - block * BS);
+                dst.put(bytes, (int) (block * BS), n);
+                return n;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+    }
+
+    @Test
+    void aSourceWithoutBlock0GivesTheSameHeaderAndBlocks() throws Exception {
+        ByteBuffer f = newFile(6, 6, 10271156L);
+        for (long b = 2; b < 6; b++) {
+            putBlock(f, b, SEQ);
+        }
+        try (RedoFile file = RedoFile.open(write(f, "arc")); RedoFile other = RedoFile.open(withoutBlock0(f, 6))) {
+            assertEquals(file.header(), other.header());
+            assertEquals("+DG/arc", other.name());
+            assertEquals(file.scan(), other.scan());
+            assertTrue(other.scan().complete());
+        }
+    }
+
     @Test
     void headerFields() throws Exception {
         ByteBuffer f = newFile(6, 6, 10271156L);

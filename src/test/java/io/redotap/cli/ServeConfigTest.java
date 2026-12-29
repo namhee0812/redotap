@@ -1,6 +1,7 @@
 package io.redotap.cli;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -69,6 +70,36 @@ class ServeConfigTest {
         String text = BASE.replace("owners=APP", "owners= APP , HR,APP,,");
         assertEquals(List.of("APP", "HR"),
                 load(write(text, "rw-r--r--"), Map.of(ServeConfig.PASSWORD_ENV, "pw")).owners());
+    }
+
+    @Test
+    void asmIsOffWhenItsKeysAreAbsent() throws Exception {
+        ServeConfig config = load(write(BASE + "db.password=pw\n", "rw-------"), Map.of(ServeConfig.ASM_PASSWORD_ENV, "x"));
+        assertNull(config.asmUrl());
+        assertNull(config.asmUser());
+        assertNull(config.asmPassword());
+    }
+
+    @Test
+    void asmKeysAreReadAndTheEnvironmentPasswordWins() throws Exception {
+        String asm = "asm.url=jdbc:oracle:thin:@//h:1521/+ASM\nasm.user=tap\n";
+        ServeConfig file = load(write(BASE + "db.password=pw\n" + asm + "asm.password=ap\n", "rw-------"), Map.of());
+        assertEquals("jdbc:oracle:thin:@//h:1521/+ASM", file.asmUrl());
+        assertEquals("tap", file.asmUser());
+        assertEquals("ap", file.asmPassword());
+        ServeConfig env = load(write(BASE + asm + "asm.password=ap\n", "rw-------"),
+                Map.of(ServeConfig.PASSWORD_ENV, "pw", ServeConfig.ASM_PASSWORD_ENV, "ep"));
+        assertEquals("ep", env.asmPassword());
+    }
+
+    @Test
+    void incompleteAsmKeysFail() throws IOException {
+        Map<String, String> db = Map.of(ServeConfig.PASSWORD_ENV, "pw");
+        assertTrue(failure(BASE + "asm.url=u\n", "rw-r--r--", db).contains("missing asm.user"));
+        assertTrue(failure(BASE + "asm.user=tap\n", "rw-r--r--", db).contains("missing asm.url"));
+        assertTrue(failure(BASE + "asm.password=ap\n", "rw-------", db).contains("asm.password without asm.url"));
+        assertTrue(failure(BASE + "asm.url=u\nasm.user=tap\n", "rw-r--r--", db).contains("no ASM password"));
+        assertTrue(failure(BASE + "asm.url=u\nasm.user=tap\nasm.password=ap\n", "rw-r--r--", db).contains("chmod 600"));
     }
 
     @Test

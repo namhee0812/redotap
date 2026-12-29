@@ -1,5 +1,9 @@
 package io.redotap.stream;
 
+import io.redotap.common.RedoFormatException;
+import io.redotap.reader.AsmAccess;
+import io.redotap.reader.RedoFile;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -32,11 +36,37 @@ public final class DbLogFinder implements LogFinder {
     private final String url;
     private final String user;
     private final String password;
+    private final AsmAccess asm;
 
-    public DbLogFinder(String url, String user, String password) {
+    /** asm 은 ASM 에 있는 로그를 읽을 접속. ASM 을 쓰지 않으면 NULL. */
+    public DbLogFinder(String url, String user, String password, AsmAccess asm) {
         this.url = url;
         this.user = user;
         this.password = password;
+        this.asm = asm;
+    }
+
+    /** 뷰가 준 이름이 + 로 시작하면 ASM 에서, 아니면 파일로 읽는다. */
+    @Override
+    public RedoFile open(Path path) throws IOException, RedoFormatException {
+        String name = path.toString();
+        if (!AsmAccess.isAsmName(name)) {
+            return RedoFile.open(path);
+        }
+        if (asm == null) {
+            throw new IOException(name + " is in ASM and asm.url is not set");
+        }
+        return RedoFile.open(asm.open(name));
+    }
+
+    /** ASM 에 있는 온라인 로그 멤버 수. */
+    public long asmMembers() throws SQLException {
+        try (Connection conn = DriverManager.getConnection(url, user, password);
+                PreparedStatement st = conn.prepareStatement("SELECT COUNT(*) FROM V$LOGFILE WHERE MEMBER LIKE '+%'");
+                ResultSet rs = st.executeQuery()) {
+            rs.next();
+            return rs.getLong(1);
+        }
     }
 
     @Override

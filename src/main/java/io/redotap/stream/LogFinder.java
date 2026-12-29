@@ -1,5 +1,8 @@
 package io.redotap.stream;
 
+import io.redotap.common.RedoFormatException;
+import io.redotap.reader.RedoFile;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.List;
@@ -18,4 +21,9 @@ public interface LogFinder {
 
     /** 그 시퀀스의 파일 후보. 온라인 로그가 앞에 온다. 아직 없으면 빈 목록. */
     List<Path> find(long sequence) throws SQLException;
+
+    /** find 가 준 후보를 연다. */
+    default RedoFile open(Path path) throws IOException, RedoFormatException {
+        return RedoFile.open(path);
+    }
 }

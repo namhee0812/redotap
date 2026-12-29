@@ -63,7 +63,7 @@ final class LogFollower {
                 path = locate(sequence);
             }
             if (path != null) {
-                try (RedoFile file = RedoFile.open(path)) {
+                try (RedoFile file = finder.open(path)) {
                     RedoFileHeader header = file.header();
                     // 온라인 로그가 다음 시퀀스로 재사용됐으면 아카이브된 것을 다시 찾는다. 읽던 블록부터 이어 읽는다.
                     if (header.sequence() != sequence) {
@@ -147,7 +147,7 @@ final class LogFollower {
     /** 헤더의 시퀀스가 맞는 첫 후보. 없으면 NULL. */
     private Path locate(long sequence) throws SQLException {
         for (Path candidate : finder.find(sequence)) {
-            try (RedoFile file = RedoFile.open(candidate)) {
+            try (RedoFile file = finder.open(candidate)) {
                 if (file.header().sequence() == sequence) {
                     return candidate;
                 }

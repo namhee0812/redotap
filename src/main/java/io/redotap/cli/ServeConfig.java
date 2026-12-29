@@ -36,7 +36,8 @@ import java.util.function.Function;
  */
 public record ServeConfig(int port, Path checkpointFile, String dbUrl, String dbUser, String dbPassword,
         List<String> owners, List<String> tables, long pollIntervalMillis, int memoryMaxMb, int memorySwapMb,
-        Path swapPath, List<Group> groups, int groupsMax, String heartbeatTable, int queueMaxMb) {
+        Path swapPath, List<Group> groups, int groupsMax, String heartbeatTable, int queueMaxMb,
+        String asmUrl, String asmUser, String asmPassword) {
 
     /**
      * 커넥터 하나가 받는 테이블 묶음.
@@ -63,10 +64,11 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
     private static final Pattern MEMORY = Pattern.compile("(\\d+)\\s*(|M|MB|G|GB)", Pattern.CASE_INSENSITIVE);
 
     public static final String PASSWORD_ENV = "REDOTAP_DB_PASSWORD";
+    public static final String ASM_PASSWORD_ENV = "REDOTAP_ASM_PASSWORD";
 
     private static final Set<String> KEYS = Set.of("port", "checkpoint.file", "db.url", "db.user",
             "db.password", "owners", "tables", "poll.interval.ms", "memory.max", "memory.swap", "swap.path", "groups.max",
-            "heartbeat.table", "queue.max");
+            "heartbeat.table", "queue.max", "asm.url", "asm.user", "asm.password");
 
     /** 설정이 잘못됐을 때. 메시지는 그대로 사용자에게 보여 준다. */
     public static final class InvalidConfigException extends Exception {
@@ -78,7 +80,7 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
     }
 
     /**
-     * 비밀번호는 환경 변수에 있으면 그것을, 없으면 파일의 db.password 를 쓴다.
+     * 비밀번호는 환경 변수에 있으면 그것을, 없으면 파일의 db.password, asm.password 를 쓴다.
      * 파일에 비밀번호가 있으면 소유자만 읽을 수 있는 파일이어야 한다.
      */
     public static ServeConfig load(Path file, Function<String, String> env) throws IOException, InvalidConfigException {
@@ -183,9 +185,31 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
             }
             checkPrivate(file);
         }
+        // ASM 접속은 redo 가 ASM 에 있을 때만 적는다. 적으려면 셋 다 있어야 한다.
+        String asmUrl = p.getProperty("asm.url", "").trim();
+        String asmUser = p.getProperty("asm.user", "").trim();
+        String asmPassword = null;
+        if (asmUrl.isEmpty() && asmUser.isEmpty()) {
+            if (!p.getProperty("asm.password", "").trim().isEmpty()) {
+                throw new InvalidConfigException("asm.password without asm.url in " + file);
+            }
+            asmUrl = null;
+            asmUser = null;
+        } else {
+            asmUrl = required(p, file, "asm.url");
+            asmUser = required(p, file, "asm.user");
+            asmPassword = env.apply(ASM_PASSWORD_ENV);
+            if (asmPassword == null || asmPassword.isEmpty()) {
+                asmPassword = p.getProperty("asm.password", "").trim();
+                if (asmPassword.isEmpty()) {
+                    throw new InvalidConfigException("no ASM password: set asm.password in " + file + " or " + ASM_PASSWORD_ENV);
+                }
+                checkPrivate(file);
+            }
+        }
         return new ServeConfig(port, base.resolve(required(p, file, "checkpoint.file")), required(p, file, "db.url"),
                 required(p, file, "db.user"), password, owners, tables, poll, memory, swapMb, swapPath,
-                groups, groupsMax, heartbeat, queueMb);
+                groups, groupsMax, heartbeat, queueMb, asmUrl, asmUser, asmPassword);
     }
 
     /** "group.이름" 줄들을 이름 순으로 읽는다. 한 테이블은 한 그룹에만 들 수 있다. 테이블의 소유자를 owners 에 더한다. */
@@ -281,7 +305,7 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
         }
         for (PosixFilePermission permission : permissions) {
             if (permission != PosixFilePermission.OWNER_READ && permission != PosixFilePermission.OWNER_WRITE) {
-                throw new InvalidConfigException(file + " holds db.password and must be readable by its owner only (chmod 600)");
+                throw new InvalidConfigException(file + " holds a password and must be readable by its owner only (chmod 600)");
             }
         }
     }

@@ -23,6 +23,7 @@ import io.redotap.cli.TxnsCommand;
 import io.redotap.common.RedoFormatException;
 import io.redotap.common.Scn;
 import io.redotap.output.TableFilter;
+import io.redotap.reader.AsmAccess;
 import io.redotap.reader.RedoFile;
 import io.redotap.reader.RedoFileHeader;
 import io.redotap.txn.TxSwap;
@@ -43,6 +44,8 @@ import java.util.function.Function;
 public final class Main {
 
     private static final String PASSWORD_ENV = ServeConfig.PASSWORD_ENV;
+    private static final String ASM_URL_ENV = "REDOTAP_ASM_URL";
+    private static final String ASM_USER_ENV = "REDOTAP_ASM_USER";
     /** 내리는 기준을 설정하지 않았을 때 힙 상한을 이 값으로 나눠 쓴다. */
     private static final int SWAP_DIVISOR = 2;
 
@@ -80,7 +83,7 @@ public final class Main {
                 || args[0].equals("txns"))) {
             return usage(err);
         }
-        return withRedoFile(args[1], out, err, file -> {
+        return withRedoFile(args[1], out, err, env, file -> {
             if (args[0].equals("scan")) {
                 return printScan(file, out);
             }
@@ -99,8 +102,21 @@ public final class Main {
     }
 
     /** redo 파일을 열어 헤더를 출력한 뒤 body 를 실행한다. */
-    private static int withRedoFile(String path, PrintStream out, PrintStream err, FileBody body) {
-        try (RedoFile file = RedoFile.open(Path.of(path))) {
+    private static int withRedoFile(String path, PrintStream out, PrintStream err, Function<String, String> env,
+            FileBody body) {
+        AsmAccess asm = null;
+        if (AsmAccess.isAsmName(path)) {
+            String url = env.apply(ASM_URL_ENV);
+            String user = env.apply(ASM_USER_ENV);
+            String password = env.apply(ServeConfig.ASM_PASSWORD_ENV);
+            if (url == null || user == null || password == null) {
+                err.println("error: " + path + " is in ASM: set " + ASM_URL_ENV + ", " + ASM_USER_ENV + " and "
+                        + ServeConfig.ASM_PASSWORD_ENV);
+                return Outcome.EXIT_USAGE;
+            }
+            asm = new AsmAccess(url, user, password);
+        }
+        try (AsmAccess closing = asm; RedoFile file = asm == null ? RedoFile.open(Path.of(path)) : RedoFile.open(asm.open(path))) {
             printHeader(file, out);
             return body.run(file);
         } catch (IOException e) {
@@ -126,6 +142,8 @@ public final class Main {
         err.println("       redotap events <redo file> <jdbc url> <db user> <owner|owner.table>[,...] [scn]");
         err.println("                                    print committed transactions as stream messages");
         err.println("       redotap serve <config file>  serve stream messages as the config file says");
+        err.println("a redo file whose name starts with + is read from ASM: set " + ASM_URL_ENV + ", " + ASM_USER_ENV
+                + " and " + ServeConfig.ASM_PASSWORD_ENV);
         return Outcome.EXIT_USAGE;
     }
 
@@ -211,6 +229,17 @@ public final class Main {
                     return Outcome.EXIT_ERROR;
                 }
             }
+            if (config.asmUrl() != null) {
+                try (AsmAccess asm = new AsmAccess(config.asmUrl(), config.asmUser(), config.asmPassword())) {
+                    asm.check();
+                } catch (SQLException e) {
+                    err.println("error: cannot connect to ASM as " + config.asmUser() + ": " + e.getMessage().strip());
+                    return Outcome.EXIT_ERROR;
+                }
+            } else if (finder(config).asmMembers() > 0) {
+                err.println("error: online logs are in ASM and asm.url is not set");
+                return Outcome.EXIT_ERROR;
+            }
             // 실행 스크립트를 거치지 않고 띄우면 두 값이 다를 수 있다.
             long heap = Runtime.getRuntime().maxMemory();
             long swapBytes = config.memorySwapMb() > 0 ? (long) config.memorySwapMb() << 20 : heap / SWAP_DIVISOR;
@@ -237,7 +266,7 @@ public final class Main {
                 }
                 Path file = config.checkpointFile();
                 SharedReader shared = new SharedReader(
-                        new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),
+                        finder(config),
                         new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
                         new Checkpoint(file.resolveSibling(file.getFileName() + ".shared")), config.owners(), filters,
                         new PrefixLog(err, "shared reader: "), config.pollIntervalMillis(),
@@ -249,7 +278,7 @@ public final class Main {
                     PrintStream log = new PrefixLog(err, "group " + group.name() + ": ");
                     Checkpoint checkpoint = new Checkpoint(checkpointFile);
                     RedoLogSource own = new RedoLogSource(
-                            new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),
+                            finder(config),
                             new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
                             checkpoint, filter, log, config.pollIntervalMillis(),
                             new TxSwap(config.swapPath().resolve(group.name()), each));
@@ -270,12 +299,19 @@ public final class Main {
         }
     }
 
+    /** 로그를 찾고 여는 쪽. 읽는 스레드마다 하나씩 만든다. ASM 접속도 그 수만큼 생긴다. */
+    private static DbLogFinder finder(ServeConfig config) {
+        AsmAccess asm = config.asmUrl() == null ? null
+                : new AsmAccess(config.asmUrl(), config.asmUser(), config.asmPassword());
+        return new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword(), asm);
+    }
+
     /** 테이블 묶음 하나를 따로 읽어 보내는 채널. */
     private static StreamServer.Channel channel(ServeConfig config, String name, List<String> tables, Path checkpointFile,
             TxSwap swap, PrintStream log) throws IOException {
         Checkpoint checkpoint = new Checkpoint(checkpointFile);
         MessageSource source = new RedoLogSource(
-                new DbLogFinder(config.dbUrl(), config.dbUser(), config.dbPassword()),
+                finder(config),
                 new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
                 checkpoint, new TableFilter(config.owners(), tables), log, config.pollIntervalMillis(), swap);
         return new StreamServer.Channel(name, source, checkpoint);
@@ -292,10 +328,10 @@ public final class Main {
         try {
             if (args[0].equals("events")) {
                 EventsCommand events = EventsCommand.load(db.url(), db.user(), db.password(), db.filter(), db.scn());
-                return withRedoFile(args[1], utfOut, utfErr, file -> events.run(file, args[1], utfOut, utfErr));
+                return withRedoFile(args[1], utfOut, utfErr, env, file -> events.run(file, args[1], utfOut, utfErr));
             }
             RowsCommand command = RowsCommand.load(db.url(), db.user(), db.password(), db.owners(), db.scn());
-            return withRedoFile(args[1], utfOut, utfErr, file -> command.run(file, args[1], utfOut, utfErr));
+            return withRedoFile(args[1], utfOut, utfErr, env, file -> command.run(file, args[1], utfOut, utfErr));
         } catch (SQLException | RedoFormatException e) {
             utfErr.println("error: " + e.getMessage());
             return Outcome.EXIT_ERROR;
