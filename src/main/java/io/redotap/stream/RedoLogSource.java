@@ -24,6 +24,8 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.LongSupplier;
 
@@ -81,19 +83,23 @@ public final class RedoLogSource implements MessageSource {
         final MessageBuilder builder;
         final TransactionAssembler assembler;
         final List<Transaction> committed = new ArrayList<>();
-        /** 읽은 로그의 첫 SCN → 시퀀스. 트랜잭션이 시작한 로그를 찾는 데 쓴다. */
-        final TreeMap<Long, Long> firstScns = new TreeMap<>();
-
-        /** 마지막으로 알린 다시 시작할 자리의 시퀀스. */
-        long pointSequence;
+        /** 스레드 번호 → 읽은 로그의 첫 SCN → 시퀀스. 트랜잭션이 시작한 로그를 찾는 데 쓴다. */
+        final Map<Integer, TreeMap<Long, Long>> firstScns = new TreeMap<>();
+        /** 스레드 번호 → 마지막으로 알린 다시 시작할 자리의 시퀀스. */
+        final Map<Integer, Long> point = new TreeMap<>();
+        /** redo 스레드가 여럿인지. 다시 시작할 자리를 적는 모양이 다르다. */
+        final boolean threads;
+        private long timeRaw = -1;
+        private long timeNanos;
         /** 메시지를 보낸 마지막 트랜잭션의 커밋 SCN. 그 뒤로 자리를 알렸으면 {@link Scn#NONE}. */
         long sentScn = Scn.NONE;
 
-        /** saved 가 NULL 이면 사전을 DB 에서 로그의 첫 SCN 시점으로 읽는다. */
-        Reading(RedoFileHeader header, byte[] saved) throws SQLException, RedoFormatException, IOException {
-            dict = saved != null ? DictionaryCodec.decode(saved) : dictionaries.load(header.firstScn());
+        /** saved 가 NULL 이면 사전을 DB 에서 dictScn 시점으로 읽는다. header 는 처음 연 로그 중 아무것이다. */
+        Reading(RedoFileHeader header, long dictScn, byte[] saved, boolean threads)
+                throws SQLException, RedoFormatException, IOException {
+            this.threads = threads;
+            dict = saved != null ? DictionaryCodec.decode(saved) : dictionaries.load(dictScn);
             DictionaryLoader.DbCharsets charsets = dictionaries.charsets();
-            pointSequence = header.sequence();
             ValueDecoder decoder = new ValueDecoder(charsets.database(), charsets.national());
             rows = new RowPipeline(dict, decoder.databaseCharset(), filter);
             for (String missing : rows.missingTables()) {
@@ -123,13 +129,42 @@ public final class RedoLogSource implements MessageSource {
             if (oldest == Scn.NONE || next.beginScn() < oldest) {
                 oldest = next.beginScn();
             }
-            var entry = firstScns.floorEntry(oldest);
-            long from = entry == null ? firstScns.firstEntry().getValue() : entry.getValue();
-            if (from > pointSequence) {
-                sink.restartPoint(new Checkpoint.Restart(from, sentScn, DictionaryCodec.encode(dict, sentScn)));
-                pointSequence = from;
+            // 스레드마다 그 SCN 이 든 로그부터 다시 읽으면 된다. 어느 스레드도 뒤로 가지 않고 하나라도 앞으로 갈 때만 알린다.
+            Map<Integer, Long> from = new TreeMap<>();
+            boolean forward = false;
+            for (Map.Entry<Integer, TreeMap<Long, Long>> e : firstScns.entrySet()) {
+                var entry = e.getValue().floorEntry(oldest);
+                long sequence = entry == null ? e.getValue().firstEntry().getValue() : entry.getValue();
+                long before = point.get(e.getKey());
+                if (sequence < before) {
+                    sentScn = Scn.NONE;
+                    return;
+                }
+                forward |= sequence > before;
+                from.put(e.getKey(), sequence);
+            }
+            if (forward) {
+                byte[] encoded = DictionaryCodec.encode(dict, sentScn);
+                sink.restartPoint(threads ? Checkpoint.Restart.ofThreads(from, sentScn, encoded)
+                        : new Checkpoint.Restart(from.values().iterator().next(), sentScn, encoded));
+                point.putAll(from);
             }
             sentScn = Scn.NONE;
+        }
+
+        /** thread 가 sequence 의 로그를 열었다. 맨 처음 연 것이 그 스레드의 다시 시작할 자리다. */
+        void opened(int thread, long sequence, long firstScn) {
+            firstScns.computeIfAbsent(thread, t -> new TreeMap<>()).put(firstScn, sequence);
+            point.putIfAbsent(thread, sequence);
+        }
+
+        /** 묶음의 시각 원값을 나노초로. 같은 값이 이어지므로 마지막 것을 기억해 둔다. */
+        long nanos(long raw) {
+            if (raw != timeRaw) {
+                timeNanos = timeNanos(raw);
+                timeRaw = raw;
+            }
+            return timeNanos;
         }
     }
 
@@ -171,6 +206,14 @@ public final class RedoLogSource implements MessageSource {
 
     private MessageBuilder read(Resume from, Sink sink, Stop stop)
             throws IOException, RedoFormatException, SQLException, InterruptedException {
+        List<Integer> threads = finder.threads();
+        if (threads.size() > 1) {
+            if (stop != null) {
+                throw new RedoFormatException("table groups are not read from a database with " + threads.size()
+                        + " redo threads");
+            }
+            return readThreads(threads, from, sink);
+        }
         LogFollower follower = new LogFollower(finder, log, pollMillis);
         Checkpoint.Restart saved = checkpoint.restart();
         long first = saved != null ? saved.sequence() : finder.sequenceOf(from.scn());
@@ -195,7 +238,7 @@ public final class RedoLogSource implements MessageSource {
                                 + sequence + " which starts at SCN " + header.firstScn());
                     }
                     try {
-                        reading[0] = new Reading(header, saved == null ? null : saved.dictionary());
+                        reading[0] = new Reading(header, header.firstScn(), saved == null ? null : saved.dictionary(), false);
                     } catch (SQLException e) {
                         if (sequence == requested) {
                             throw e;
@@ -210,7 +253,7 @@ public final class RedoLogSource implements MessageSource {
                                 DictionaryCodec.encode(reading[0].dict, header.firstScn())));
                     }
                 }
-                reading[0].firstScns.put(header.firstScn(), sequence);
+                reading[0].opened(1, sequence, header.firstScn());
                 return -1;
             }
 
@@ -225,6 +268,109 @@ public final class RedoLogSource implements MessageSource {
             }
         });
         return reading[0].builder;
+    }
+
+    /** 사전을 그 시점으로 읽지 못했다. 더 뒤의 로그부터 다시 해 본다. */
+    private static final class DictionaryUnavailable extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        DictionaryUnavailable(SQLException cause) {
+            super(cause);
+        }
+    }
+
+    /**
+     * redo 스레드가 여럿인 DB 를 읽는다. 스레드마다 따로 읽어 레코드를 SCN 순서로 합친 뒤 하나의 흐름으로 처리한다.
+     * 끝나지 않는다. 인터럽트되거나 오류가 나면 읽는 스레드를 멈추고 나간다.
+     */
+    private MessageBuilder readThreads(List<Integer> threads, Resume from, Sink sink)
+            throws IOException, RedoFormatException, SQLException, InterruptedException {
+        Checkpoint.Restart saved = checkpoint.restart();
+        if (saved != null && (saved.threads() == null || !saved.threads().keySet().equals(Set.copyOf(threads)))) {
+            throw new RedoFormatException("the restart point is for redo threads "
+                    + (saved.threads() == null ? "[1]" : new TreeMap<>(saved.threads()).keySet()) + " and the database has " + threads);
+        }
+        if (saved != null && from.scn() < saved.scn()) {
+            throw new RedoFormatException("requested SCN " + from.scn() + " is before the restart point at SCN " + saved.scn());
+        }
+        Map<Integer, LogFinder> finders = new TreeMap<>();
+        Map<Integer, Long> requested = new TreeMap<>();
+        Map<Integer, Long> first = new TreeMap<>();
+        for (int thread : threads) {
+            LogFinder one = finder.forThread(thread);
+            finders.put(thread, one);
+            if (saved != null) {
+                first.put(thread, saved.threads().get(thread));
+            } else {
+                long sequence = one.sequenceOf(from.scn());
+                requested.put(thread, sequence);
+                // 지금 열려 있는 트랜잭션이 시작한 로그부터 읽는다. 스레드마다 그 SCN 이 든 로그가 다르다.
+                first.put(thread, new LogFollower(one, new PrefixLog(log, "thread " + thread + ": "), pollMillis)
+                        .firstSequence(from.scn(), sequence));
+            }
+        }
+        try {
+            return readThreads(finders, first, saved, from, sink);
+        } catch (DictionaryUnavailable e) {
+            if (saved != null || first.equals(requested)) {
+                throw (SQLException) e.getCause();
+            }
+            log.println("dictionary as of sequences " + first + " is not available, reading from sequences " + requested
+                    + ": transactions that began before them are not captured: " + e.getCause().getMessage().trim());
+        }
+        try {
+            return readThreads(finders, requested, null, from, sink);
+        } catch (DictionaryUnavailable e) {
+            throw (SQLException) e.getCause();
+        }
+    }
+
+    private MessageBuilder readThreads(Map<Integer, LogFinder> finders, Map<Integer, Long> first, Checkpoint.Restart saved,
+            Resume from, Sink sink)
+            throws IOException, RedoFormatException, SQLException, InterruptedException, DictionaryUnavailable {
+        log.println("reading redo threads from sequences " + first + (saved != null && saved.dictionary() != null
+                ? " with the dictionary saved at SCN " + saved.scn() : ""));
+        try (ThreadReaders readers = new ThreadReaders(finders, first, log, pollMillis)) {
+            // 스레드마다 처음 여는 로그의 헤더를 먼저 받는다. 사전은 그 로그들이 모두 시작한 뒤의 시점으로 읽는다.
+            Map<Integer, ThreadReaders.Opened> heads = new TreeMap<>();
+            long dictScn = 0;
+            for (int thread : first.keySet()) {
+                ThreadReaders.Opened head = (ThreadReaders.Opened) readers.take(thread);
+                if (from.scn() < head.header().firstScn()) {
+                    throw new RedoFormatException("requested SCN " + from.scn() + " is before sequence " + head.sequence()
+                            + " of thread " + thread + " which starts at SCN " + head.header().firstScn());
+                }
+                heads.put(thread, head);
+                dictScn = Math.max(dictScn, head.header().firstScn());
+            }
+            RedoFileHeader any = heads.values().iterator().next().header();
+            Reading reading;
+            try {
+                reading = new Reading(any, dictScn, saved == null ? null : saved.dictionary(), true);
+            } catch (SQLException e) {
+                throw new DictionaryUnavailable(e);
+            }
+            Map<Integer, Long> opened = new TreeMap<>();
+            for (Map.Entry<Integer, ThreadReaders.Opened> e : heads.entrySet()) {
+                reading.opened(e.getKey(), e.getValue().sequence(), e.getValue().header().firstScn());
+                opened.put(e.getKey(), e.getValue().sequence());
+            }
+            if (saved == null) {
+                checkpoint.restart(Checkpoint.Restart.ofThreads(opened, dictScn, DictionaryCodec.encode(reading.dict, dictScn)));
+            }
+            ThreadMerger merger = new ThreadMerger(List.copyOf(first.keySet()));
+            ThreadMerger.Out out = (thread, raw, record) -> process(reading, reading.nanos(raw), record, from, sink);
+            while (true) {
+                int thread = merger.behind();
+                ThreadReaders.Event event = readers.take(thread);
+                if (event instanceof ThreadReaders.Opened o) {
+                    reading.opened(thread, o.sequence(), o.header().firstScn());
+                } else {
+                    merger.add(thread, ((ThreadReaders.Read) event).lwn());
+                    merger.drain(out);
+                }
+            }
+        }
     }
 
     /** 트랜잭션에서 내보낼 행 변경의 수를 세는 쪽. */
@@ -252,27 +398,33 @@ public final class RedoLogSource implements MessageSource {
             throws RedoFormatException, IOException {
         long time = timeNanos(lwn.timestamp());
         for (RedoRecord record : lwn.records()) {
-            reading.assembler.add(record);
-            for (Transaction tx : reading.committed) {
-                reading.offerPoint(tx, sink);
-                try {
-                    if (skips(reading.builder, reading.rows::countOutput, tx, from)) {
-                        // 보내지 않아도 사전 변경은 반영해야 한다.
-                        reading.rows.process(tx, row -> { });
-                        continue;
-                    }
-                    if (reading.builder.send(tx, to -> reading.rows.process(tx, to), time, sink::send) > 0) {
-                        reading.sentScn = tx.commitScn();
-                    }
-                } finally {
-                    if (tx.swapWritten() > 0) {
-                        log.println("transaction " + tx.xid() + " was committed with " + tx.opCount() + " operations, "
-                                + tx.swapWritten() + " bytes had been written to " + swap.dir());
-                    }
-                    tx.discard();
-                }
-            }
-            reading.committed.clear();
+            process(reading, time, record, from, sink);
         }
+    }
+
+    /** 레코드 하나를 조립기에 넣고, 그것으로 끝난 트랜잭션을 보낸다. time 은 그 레코드가 든 묶음의 시각이다. */
+    private void process(Reading reading, long time, RedoRecord record, Resume from, Sink sink)
+            throws RedoFormatException, IOException {
+        reading.assembler.add(record);
+        for (Transaction tx : reading.committed) {
+            reading.offerPoint(tx, sink);
+            try {
+                if (skips(reading.builder, reading.rows::countOutput, tx, from)) {
+                    // 보내지 않아도 사전 변경은 반영해야 한다.
+                    reading.rows.process(tx, row -> { });
+                    continue;
+                }
+                if (reading.builder.send(tx, to -> reading.rows.process(tx, to), time, sink::send) > 0) {
+                    reading.sentScn = tx.commitScn();
+                }
+            } finally {
+                if (tx.swapWritten() > 0) {
+                    log.println("transaction " + tx.xid() + " was committed with " + tx.opCount() + " operations, "
+                            + tx.swapWritten() + " bytes had been written to " + swap.dir());
+                }
+                tx.discard();
+            }
+        }
+        reading.committed.clear();
     }
 }

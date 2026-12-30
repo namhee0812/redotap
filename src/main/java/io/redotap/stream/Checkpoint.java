@@ -10,7 +10,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.Map;
 import java.util.Properties;
+import java.util.TreeMap;
 
 /**
  * 다시 시작할 때 필요한 상태. 위치는 파일 하나에, 사전은 그 옆의 파일에 둔다.
@@ -20,6 +22,7 @@ public final class Checkpoint {
 
     private static final long NONE = -1;
     private static final String KEY_START = "start.sequence";
+    private static final String KEY_THREAD = "start.thread.";
     private static final String KEY_DICT = "dictionary.scn";
     private static final String KEY_SCN = "confirmed.scn";
     private static final String KEY_IDX = "confirmed.idx";
@@ -30,12 +33,29 @@ public final class Checkpoint {
      * @param sequence 이 시퀀스의 로그부터 읽는다
      * @param scn 사전이 나타내는 시점. 커밋 SCN 이 이 값 이하인 트랜잭션의 사전 변경은 이미 들어 있다
      * @param dictionary 저장된 사전. 없으면 NULL
+     * @param threads redo 스레드가 여럿일 때 스레드 번호마다 읽기 시작할 시퀀스. 하나면 NULL.
+     *        있을 때 sequence 는 이 시퀀스들의 합이라, 어느 스레드든 앞으로 가면 커진다
      */
-    public record Restart(long sequence, long scn, byte[] dictionary) {
+    public record Restart(long sequence, long scn, byte[] dictionary, Map<Integer, Long> threads) {
+
+        public Restart(long sequence, long scn, byte[] dictionary) {
+            this(sequence, scn, dictionary, null);
+        }
+
+        /** 스레드마다 읽기 시작할 시퀀스로 만든다. */
+        public static Restart ofThreads(Map<Integer, Long> threads, long scn, byte[] dictionary) {
+            long sum = 0;
+            for (long sequence : threads.values()) {
+                sum += sequence;
+            }
+            return new Restart(sum, scn, dictionary, Map.copyOf(threads));
+        }
     }
 
     private final Path path;
     private long startSequence = NONE;
+    /** 스레드가 여럿일 때 스레드마다의 시작 시퀀스. 하나면 NULL. */
+    private Map<Integer, Long> startThreads;
     private long dictionaryScn = NONE;
     private Resume confirmed;
 
@@ -51,6 +71,14 @@ public final class Checkpoint {
         }
         try {
             startSequence = Long.parseLong(p.getProperty(KEY_START, Long.toString(NONE)));
+            for (String key : p.stringPropertyNames()) {
+                if (key.startsWith(KEY_THREAD)) {
+                    if (startThreads == null) {
+                        startThreads = new TreeMap<>();
+                    }
+                    startThreads.put(Integer.parseInt(key.substring(KEY_THREAD.length())), Long.parseLong(p.getProperty(key)));
+                }
+            }
             dictionaryScn = Long.parseLong(p.getProperty(KEY_DICT, Long.toString(NONE)));
             if (p.getProperty(KEY_SCN) != null) {
                 confirmed = new Resume(Long.parseLong(p.getProperty(KEY_SCN)), Long.parseLong(p.getProperty(KEY_IDX)));
@@ -65,7 +93,9 @@ public final class Checkpoint {
         if (startSequence == NONE) {
             return null;
         }
-        return new Restart(startSequence, dictionaryScn, dictionaryScn == NONE ? null : Files.readAllBytes(dictionaryFile(dictionaryScn)));
+        return new Restart(startSequence, dictionaryScn,
+                dictionaryScn == NONE ? null : Files.readAllBytes(dictionaryFile(dictionaryScn)),
+                startThreads == null ? null : Map.copyOf(startThreads));
     }
 
     /** 받는 쪽이 확인한 마지막 위치. 없으면 NULL. */
@@ -99,6 +129,7 @@ public final class Checkpoint {
         Files.createDirectories(path.getParent());
         write(dictionaryFile(to.scn()), to.dictionary());
         startSequence = to.sequence();
+        startThreads = to.threads() == null ? null : new TreeMap<>(to.threads());
         dictionaryScn = to.scn();
         return true;
     }
@@ -121,6 +152,11 @@ public final class Checkpoint {
     private void save() throws IOException {
         StringBuilder text = new StringBuilder();
         text.append(KEY_START).append('=').append(startSequence).append('\n');
+        if (startThreads != null) {
+            for (Map.Entry<Integer, Long> e : startThreads.entrySet()) {
+                text.append(KEY_THREAD).append(e.getKey()).append('=').append(e.getValue()).append('\n');
+            }
+        }
         text.append(KEY_DICT).append('=').append(dictionaryScn).append('\n');
         if (confirmed != null) {
             text.append(KEY_SCN).append('=').append(confirmed.scn()).append('\n');

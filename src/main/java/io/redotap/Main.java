@@ -273,6 +273,14 @@ public final class Main {
                 err.println("error: online logs are in ASM and asm.url is not set");
                 return Outcome.EXIT_ERROR;
             }
+            List<Integer> redoThreads = finder(config).threads();
+            if (redoThreads.size() > 1) {
+                if (!config.groups().isEmpty()) {
+                    err.println("error: the database has redo threads " + redoThreads + " and table groups are not supported with more than one");
+                    return Outcome.EXIT_ERROR;
+                }
+                err.println("redo threads " + redoThreads + " are read and merged in SCN order");
+            }
             // 실행 스크립트를 거치지 않고 띄우면 두 값이 다를 수 있다.
             long heap = Runtime.getRuntime().maxMemory();
             long swapBytes = config.memorySwapMb() > 0 ? (long) config.memorySwapMb() << 20 : heap / SWAP_DIVISOR;

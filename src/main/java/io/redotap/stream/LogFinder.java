@@ -27,6 +27,16 @@ public interface LogFinder {
         return RedoFile.open(path);
     }
 
+    /** DB 의 redo 스레드 번호. 인스턴스가 하나면 스레드도 하나다. */
+    default List<Integer> threads() throws SQLException {
+        return List.of(1);
+    }
+
+    /** thread 의 로그만 찾는 것. 읽는 스레드마다 하나씩 만들어 쓴다. */
+    default LogFinder forThread(int thread) {
+        return this;
+    }
+
     /** 읽기를 멈출 때 부른다. open 이 붙잡고 있는 것이 있으면 놓는다. */
     default void release() {
     }

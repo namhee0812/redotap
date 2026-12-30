@@ -39,6 +39,11 @@ public final class AsmAccess implements AutoCloseable {
         login.setProperty("internal_logon", "sysdba");
     }
 
+    /** 같은 계정으로 따로 접속하는 것을 하나 더 만든다. 읽는 스레드마다 하나씩 쓴다. */
+    public AsmAccess another() {
+        return new AsmAccess(url, login.getProperty("user"), login.getProperty("password"));
+    }
+
     /** ASM 안의 이름인지. 디스크 그룹 이름은 + 로 시작한다. */
     public static boolean isAsmName(String name) {
         return name.startsWith("+");

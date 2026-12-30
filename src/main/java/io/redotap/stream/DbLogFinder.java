@@ -15,7 +15,7 @@ import java.util.List;
 
 /**
  * DB 의 뷰에서 로그 파일을 찾는다. 부를 때마다 접속한다. 로그가 바뀔 때만 부르므로 잦지 않다.
- * thread 1 만 본다.
+ * 한 redo 스레드의 로그만 본다. 따로 정하지 않으면 스레드 1 이다.
  */
 public final class DbLogFinder implements LogFinder {
 
@@ -33,17 +33,55 @@ public final class DbLogFinder implements LogFinder {
             + " AND DELETED = 'NO' AND NAME IS NOT NULL AND STANDBY_DEST = 'NO' AND RESETLOGS_CHANGE# = "
             + THIS_INCARNATION + " ORDER BY NAME";
 
+    private static final String SQL_THREADS = "SELECT THREAD# FROM V$THREAD WHERE ENABLED <> 'DISABLED' ORDER BY THREAD#";
+    private static final String SQL_OLDEST_OPEN_ALL = "SELECT NVL(MIN(START_SCN), 0) FROM GV$TRANSACTION WHERE START_SCN > 0";
+
     private final String url;
     private final String user;
     private final String password;
     private final AsmAccess asm;
+    private final int thread;
+    /** 스레드가 여럿인 DB 의 한 스레드를 보는 것인지. 그때는 열린 트랜잭션을 모든 인스턴스에서 찾는다. */
+    private final boolean oneOfMany;
 
     /** asm 은 ASM 에 있는 로그를 읽을 접속. ASM 을 쓰지 않으면 NULL. */
     public DbLogFinder(String url, String user, String password, AsmAccess asm) {
+        this(url, user, password, asm, 1, false);
+    }
+
+    private DbLogFinder(String url, String user, String password, AsmAccess asm, int thread, boolean oneOfMany) {
         this.url = url;
         this.user = user;
         this.password = password;
         this.asm = asm;
+        this.thread = thread;
+        this.oneOfMany = oneOfMany;
+    }
+
+    @Override
+    public List<Integer> threads() throws SQLException {
+        List<Integer> out = new ArrayList<>();
+        try (Connection conn = DriverManager.getConnection(url, user, password);
+                PreparedStatement st = conn.prepareStatement(SQL_THREADS);
+                ResultSet rs = st.executeQuery()) {
+            while (rs.next()) {
+                out.add(rs.getInt(1));
+            }
+        }
+        if (out.isEmpty()) {
+            throw new SQLException("no enabled redo thread in V$THREAD");
+        }
+        return out;
+    }
+
+    /** ASM 을 쓰면 접속을 따로 하나 더 맺는다. */
+    @Override
+    public DbLogFinder forThread(int thread) {
+        return new DbLogFinder(url, user, password, asm == null ? null : asm.another(), thread, true);
+    }
+
+    private String ofThread(String sql) {
+        return sql.replace("THREAD# = 1", "THREAD# = " + thread);
     }
 
     /** 뷰가 준 이름이 + 로 시작하면 ASM 에서, 아니면 파일로 읽는다. */
@@ -79,13 +117,13 @@ public final class DbLogFinder implements LogFinder {
     @Override
     public long sequenceOf(long scn) throws SQLException {
         try (Connection conn = DriverManager.getConnection(url, user, password);
-                PreparedStatement st = conn.prepareStatement(SQL_SEQUENCE_OF)) {
+                PreparedStatement st = conn.prepareStatement(ofThread(SQL_SEQUENCE_OF))) {
             st.setLong(1, scn);
             try (ResultSet rs = st.executeQuery()) {
                 rs.next();
                 long sequence = rs.getLong(1);
                 if (rs.wasNull()) {
-                    throw new SQLException("no online or archived log holds SCN " + scn);
+                    throw new SQLException("no online or archived log" + (oneOfMany ? " of thread " + thread : "") + " holds SCN " + scn);
                 }
                 return sequence;
             }
@@ -95,10 +133,10 @@ public final class DbLogFinder implements LogFinder {
     @Override
     public long currentSequence() throws SQLException {
         try (Connection conn = DriverManager.getConnection(url, user, password);
-                PreparedStatement st = conn.prepareStatement(SQL_CURRENT);
+                PreparedStatement st = conn.prepareStatement(ofThread(SQL_CURRENT));
                 ResultSet rs = st.executeQuery()) {
             if (!rs.next()) {
-                throw new SQLException("no current log in V$LOG");
+                throw new SQLException("no current log" + (oneOfMany ? " of thread " + thread : "") + " in V$LOG");
             }
             return rs.getLong(1);
         }
@@ -107,7 +145,7 @@ public final class DbLogFinder implements LogFinder {
     @Override
     public long oldestOpenScn() throws SQLException {
         try (Connection conn = DriverManager.getConnection(url, user, password);
-                PreparedStatement st = conn.prepareStatement(SQL_OLDEST_OPEN);
+                PreparedStatement st = conn.prepareStatement(oneOfMany ? SQL_OLDEST_OPEN_ALL : SQL_OLDEST_OPEN);
                 ResultSet rs = st.executeQuery()) {
             rs.next();
             return rs.getLong(1);
@@ -119,7 +157,7 @@ public final class DbLogFinder implements LogFinder {
         List<Path> out = new ArrayList<>();
         try (Connection conn = DriverManager.getConnection(url, user, password)) {
             for (String sql : new String[] {SQL_ONLINE, SQL_ARCHIVED}) {
-                try (PreparedStatement st = conn.prepareStatement(sql)) {
+                try (PreparedStatement st = conn.prepareStatement(ofThread(sql))) {
                     st.setLong(1, sequence);
                     try (ResultSet rs = st.executeQuery()) {
                         while (rs.next()) {
