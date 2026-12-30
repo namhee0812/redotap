@@ -130,6 +130,39 @@ public final class Main {
         }
     }
 
+    /** 여러 스레드의 redo 파일을 열어 헤더를 차례로 출력한 뒤 합쳐 읽는다. 파일 시스템의 파일만 받는다. */
+    private static int mergedEvents(EventsCommand events, String[] paths, PrintStream out, PrintStream err) {
+        List<RedoFile> files = new ArrayList<>();
+        try {
+            for (String path : paths) {
+                if (AsmAccess.isAsmName(path)) {
+                    err.println("error: " + path + " is in ASM: merged reading takes files only");
+                    return Outcome.EXIT_USAGE;
+                }
+                RedoFile file = RedoFile.open(Path.of(path));
+                files.add(file);
+                printHeader(file, out);
+            }
+            return events.runMerged(files, out, err);
+        } catch (IOException e) {
+            out.flush();
+            err.println("error: cannot read " + String.join(",", paths) + ": " + e);
+            return Outcome.EXIT_ERROR;
+        } catch (RedoFormatException e) {
+            out.flush();
+            err.println("error: " + e.getMessage());
+            return Outcome.EXIT_ERROR;
+        } finally {
+            for (RedoFile file : files) {
+                try {
+                    file.close();
+                } catch (IOException e) {
+                    // 읽기만 한 파일이라 닫다가 난 오류는 결과에 영향이 없다.
+                }
+            }
+        }
+    }
+
     private static int usage(PrintStream err) {
         err.println("usage: redotap header <redo file>   print the file header");
         err.println("       redotap scan <redo file>     print the header and validate data blocks");
@@ -139,7 +172,7 @@ public final class Main {
         err.println("                                    print the dictionary (password from " + PASSWORD_ENV + ")");
         err.println("       redotap rows <redo file> <jdbc url> <db user> <owner>[,<owner>...] [scn]");
         err.println("                                    print committed row changes (password from " + PASSWORD_ENV + ")");
-        err.println("       redotap events <redo file> <jdbc url> <db user> <owner|owner.table>[,...] [scn]");
+        err.println("       redotap events <redo file>[,<redo file>...] <jdbc url> <db user> <owner|owner.table>[,...] [scn]");
         err.println("                                    print committed transactions as stream messages");
         err.println("       redotap serve <config file>  serve stream messages as the config file says");
         err.println("a redo file whose name starts with + is read from ASM: set " + ASM_URL_ENV + ", " + ASM_USER_ENV
@@ -328,6 +361,9 @@ public final class Main {
         try {
             if (args[0].equals("events")) {
                 EventsCommand events = EventsCommand.load(db.url(), db.user(), db.password(), db.filter(), db.scn());
+                if (args[1].contains(",")) {
+                    return mergedEvents(events, args[1].split(","), utfOut, utfErr);
+                }
                 return withRedoFile(args[1], utfOut, utfErr, env, file -> events.run(file, args[1], utfOut, utfErr));
             }
             RowsCommand command = RowsCommand.load(db.url(), db.user(), db.password(), db.owners(), db.scn());

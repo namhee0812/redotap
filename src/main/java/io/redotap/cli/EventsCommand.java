@@ -8,9 +8,12 @@ import io.redotap.output.MessageBuilder;
 import io.redotap.output.TableFilter;
 import io.redotap.output.RowPipeline;
 import io.redotap.output.ValueDecoder;
+import io.redotap.parser.Lwn;
+import io.redotap.parser.LwnReader;
 import io.redotap.parser.RedoRecord;
 import io.redotap.reader.RedoFile;
 import io.redotap.stream.RedoLogSource;
+import io.redotap.stream.ThreadMerger;
 import io.redotap.txn.Transaction;
 import io.redotap.txn.TransactionAssembler;
 import java.io.IOException;
@@ -20,7 +23,9 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.TreeMap;
 
 /**
  * events 명령. 커밋된 트랜잭션을 스트림으로 보낼 JSON 메시지로 바꿔 한 줄에 하나씩 출력한다.
@@ -107,5 +112,92 @@ public final class EventsCommand {
         out.flush();
         int ownerCode = DictCommand.checkOwners(dict, owners, err);
         return code != Outcome.EXIT_OK ? code : ownerCode;
+    }
+
+    /**
+     * 여러 redo 스레드의 파일을 합쳐 읽어 메시지를 출력한다. 같은 스레드의 파일은 시퀀스 순서로 잇는다.
+     * 파일이 끝난 스레드는 더 기다리지 않는다.
+     */
+    public int runMerged(List<RedoFile> files, PrintStream out, PrintStream err) throws IOException {
+        TreeMap<Integer, List<RedoFile>> byThread = new TreeMap<>();
+        for (RedoFile file : files) {
+            byThread.computeIfAbsent(file.header().thread(), t -> new ArrayList<>()).add(file);
+        }
+        TreeMap<Integer, LwnReader> readers = new TreeMap<>();
+        for (List<RedoFile> list : byThread.values()) {
+            list.sort(Comparator.comparingLong(f -> f.header().sequence()));
+        }
+        RedoFile any = files.get(0);
+        EventJson json = new EventJson(any.header().dbName(), decoder);
+        List<Transaction> committed = new ArrayList<>();
+        TransactionAssembler assembler = new TransactionAssembler(any.header().majorVersion(), tx -> {
+            if (!tx.rolledBack()) {
+                committed.add(tx);
+            }
+        });
+        assembler.objectFilter(rows::wants);
+        MessageBuilder builder = new MessageBuilder(json, filter);
+        ThreadMerger merger = new ThreadMerger(List.copyOf(byThread.keySet()));
+        ThreadMerger.Out sink = (thread, raw, record) -> {
+            assembler.add(record);
+            for (Transaction tx : committed) {
+                long built = builder.send(tx, to -> rows.process(tx, to), timeNanos(raw), m -> out.println(m.json()));
+                transactions += built == 0 ? 0 : 1;
+                messages += built;
+            }
+            committed.clear();
+        };
+        long lwns = 0;
+        long pendingMax = 0;
+        try {
+            for (int thread = merger.behind(); thread >= 0; thread = merger.behind()) {
+                Lwn lwn = null;
+                List<RedoFile> list = byThread.get(thread);
+                while (lwn == null && !list.isEmpty()) {
+                    LwnReader reader = readers.get(thread);
+                    if (reader == null) {
+                        reader = new LwnReader(list.get(0).cursor(RedoFile.FIRST_DATA_BLOCK));
+                        readers.put(thread, reader);
+                    }
+                    lwn = reader.next();
+                    if (lwn == null) {
+                        if (reader.partial()) {
+                            throw new RedoFormatException("thread " + thread + " sequence " + list.get(0).header().sequence()
+                                    + " ends in the middle of an lwn");
+                        }
+                        list.remove(0);
+                        readers.remove(thread);
+                    }
+                }
+                if (lwn == null) {
+                    merger.end(thread);
+                } else {
+                    lwns++;
+                    merger.add(thread, lwn);
+                }
+                merger.drain(sink);
+                pendingMax = Math.max(pendingMax, merger.pending());
+            }
+        } catch (RedoFormatException e) {
+            out.flush();
+            err.println("error: " + e.getMessage());
+            return Outcome.EXIT_ERROR;
+        }
+        TxnsCommand.printStats(out, assembler.stats());
+        out.println("event_transactions\t" + transactions);
+        out.println("event_messages\t" + messages);
+        out.println("event_values_failed\t" + json.valuesFailed);
+        out.println("event_values_unsupported\t" + json.valuesUnsupported);
+        out.println("row_rows_incomplete\t" + rows.stats().rowsIncomplete);
+        out.println("dict_rows_failed\t" + rows.tracker().rowsFailed);
+        out.println("merge_threads\t" + byThread.size());
+        out.println("merge_lwns\t" + lwns);
+        out.println("merge_pending_max\t" + pendingMax);
+        out.println("merge_pending_left\t" + merger.pending());
+        out.println("merge_late_records\t" + merger.lateRecords());
+        out.println("merge            complete");
+        out.flush();
+        int ownerCode = DictCommand.checkOwners(dict, owners, err);
+        return merger.pending() != 0 || merger.lateRecords() != 0 ? Outcome.EXIT_ERROR : ownerCode;
     }
 }
