@@ -32,6 +32,14 @@ public interface LogFinder {
         return List.of(1);
     }
 
+    /**
+     * 이 스레드가 닫혀 있고 sequence 부터의 로그가 없으면, 그것을 확인하기 전에 읽은 DB 의 현재 SCN 을 준다. 아니면 -1.
+     * 닫힌 스레드가 다시 열려 쓰는 redo 의 SCN 은 이 값보다 크다.
+     */
+    default long closedScn(long sequence) throws SQLException {
+        return -1;
+    }
+
     /** thread 의 로그만 찾는 것. 읽는 스레드마다 하나씩 만들어 쓴다. */
     default LogFinder forThread(int thread) {
         return this;

@@ -50,6 +50,8 @@ class RedoLogSourceThreadsTest {
     private final List<Long> loadedAt = new ArrayList<>();
     private final List<String> received = new ArrayList<>();
     private final ByteArrayOutputStream logBytes = new ByteArrayOutputStream();
+    /** 0 이상이면 스레드 2 가 닫혀 있고, 시퀀스 8 부터의 로그가 없을 때 이 값을 DB 의 현재 SCN 으로 답한다. */
+    private volatile long closedNow = -1;
 
     private static SysDictionary dictionary(long scn) {
         SysDictionary dict = new SysDictionary(scn);
@@ -82,6 +84,11 @@ class RedoLogSourceThreadsTest {
             @Override
             public List<Path> find(long sequence) {
                 return files.getOrDefault(thread + "/" + sequence, List.of());
+            }
+
+            @Override
+            public long closedScn(long sequence) {
+                return thread == 2 && sequence == 8 ? closedNow : -1;
             }
         };
     }
@@ -144,7 +151,11 @@ class RedoLogSourceThreadsTest {
     }
 
     private void write(RedoFileBuilder b, int thread, long sequence, long firstScn) throws IOException {
-        Path path = b.write(dir.resolve("t" + thread + "s" + sequence), sequence, firstScn, Scn.NONE);
+        write(b, thread, sequence, firstScn, Scn.NONE);
+    }
+
+    private void write(RedoFileBuilder b, int thread, long sequence, long firstScn, long nextScn) throws IOException {
+        Path path = b.write(dir.resolve("t" + thread + "s" + sequence), sequence, firstScn, nextScn);
         files.computeIfAbsent(thread + "/" + sequence, s -> new ArrayList<>()).add(path);
     }
 
@@ -238,5 +249,63 @@ class RedoLogSourceThreadsTest {
         RedoLogSource source = new RedoLogSource(finder, dictionaries, checkpoint, TableFilter.ofOwners(List.of("APP")),
                 new PrintStream(logBytes, true), 20, null);
         assertThrows(RedoFormatException.class, () -> source.run(new Resume(1005, 0L), null));
+    }
+
+    /** 스레드 2 는 SCN 1025 에서 닫혔고, 스레드 1 은 그 뒤로도 커밋한다. */
+    private void secondThreadClosed() throws IOException {
+        RedoFileBuilder one = new RedoFileBuilder();
+        tx(one, 2, 1010, 1);
+        tx(one, 2, 1030, 2);
+        tx(one, 2, 1060, 3);
+        write(one, 1, 10, 1000);
+        RedoFileBuilder two = new RedoFileBuilder();
+        tx(two, 4, 1020, 1);
+        write(two, 2, 7, 1005, 1025);
+    }
+
+    @Test
+    void aClosedThreadDoesNotHoldTheOthersBack() throws Exception {
+        secondThreadClosed();
+        closedNow = 5000;
+        run(checkpoint(), new Resume(1005, 0L), 12);
+        assertEquals(List.of("1012", "1012", "1012", "1022", "1022", "1022", "1032", "1032", "1032", "1062", "1062", "1062"),
+                received);
+        assertTrue(logBytes.toString().contains("redo thread 2 is closed"), logBytes.toString());
+    }
+
+    @Test
+    void aThreadThatOnlyStoppedWritingHoldsTheOthersBack() throws Exception {
+        secondThreadClosed();
+        RedoLogSource source = new RedoLogSource(finder, dictionaries, checkpoint(), TableFilter.ofOwners(List.of("APP")),
+                new PrintStream(logBytes, true), 20, null);
+        Thread runner = Thread.currentThread();
+        Thread stopper = new Thread(() -> {
+            try {
+                Thread.sleep(1500);
+            } catch (InterruptedException e) {
+                // 그대로 멈춘다.
+            }
+            runner.interrupt();
+        });
+        stopper.start();
+        try {
+            source.run(new Resume(1005, 0L), new MessageSource.Sink() {
+                @Override
+                public void send(Message message) {
+                    received.add(Long.toString(message.cScn()));
+                }
+
+                @Override
+                public void restartPoint(Checkpoint.Restart point) {
+                }
+            });
+        } catch (InterruptedException e) {
+            // 멈추라고 한 것이다.
+        } finally {
+            stopper.join();
+            Thread.interrupted();
+        }
+        // 닫혔다는 확인이 없으면 스레드 2 가 지나간 SCN 까지만 나간다.
+        assertEquals(List.of("1012", "1012", "1012", "1022", "1022", "1022"), received);
     }
 }

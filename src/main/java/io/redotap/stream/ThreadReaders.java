@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit;
 final class ThreadReaders implements AutoCloseable {
 
     /** 읽는 쪽이 넘기는 것. 로그를 새로 연 것, 또는 완성된 묶음 하나. */
-    sealed interface Event permits Opened, Read {
+    sealed interface Event permits Opened, Read, Closed {
     }
 
     /** 읽을 로그가 바뀌었다. 맨 처음 여는 로그에도 온다. */
@@ -30,9 +30,15 @@ final class ThreadReaders implements AutoCloseable {
     record Read(Lwn lwn) implements Event {
     }
 
+    /** 스레드가 닫혀 있고 읽을 것이 더 없다. 다시 열려도 scn 아래로는 쓰지 않는다. */
+    record Closed(long scn) implements Event {
+    }
+
     // 스레드마다 미리 읽어 둘 묶음 수.
     private static final int QUEUE_EVENTS = 32;
     private static final long WAIT_MILLIS = 20;
+    // 다음 로그가 없을 때 스레드가 닫혔는지 DB 에 묻는 간격.
+    private static final long CLOSED_CHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
     private static final long FIRST_NOTICE_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final long NOTICE_EVERY_NANOS = TimeUnit.SECONDS.toNanos(60);
 
@@ -41,10 +47,14 @@ final class ThreadReaders implements AutoCloseable {
         final ArrayBlockingQueue<Event> queue = new ArrayBlockingQueue<>(QUEUE_EVENTS);
         Thread runner;
         long opened = -1;
+        long checkedAt = System.nanoTime();
         volatile boolean finished;
 
-        Reader(int thread) {
+        final LogFinder finder;
+
+        Reader(int thread, LogFinder finder) {
             this.thread = thread;
+            this.finder = finder;
         }
 
         @Override
@@ -64,6 +74,20 @@ final class ThreadReaders implements AutoCloseable {
         @Override
         public boolean stop(long sequence, long block) {
             return stopped;
+        }
+
+        @Override
+        public void missing(long sequence) throws IOException, SQLException {
+            long now = System.nanoTime();
+            // 앞서 넣은 것을 아직 가져가지 않았으면 묻지 않는다. 오래된 값이 쌓이지 않게 한다.
+            if (now - checkedAt < CLOSED_CHECK_NANOS || !queue.isEmpty()) {
+                return;
+            }
+            checkedAt = now;
+            long scn = finder.closedScn(sequence);
+            if (scn >= 0) {
+                put(new Closed(scn));
+            }
         }
 
         private void put(Event event) throws IOException {
@@ -91,7 +115,7 @@ final class ThreadReaders implements AutoCloseable {
         for (Map.Entry<Integer, Long> e : first.entrySet()) {
             int thread = e.getKey();
             long sequence = e.getValue();
-            Reader reader = new Reader(thread);
+            Reader reader = new Reader(thread, finders.get(thread));
             LogFollower follower = new LogFollower(finders.get(thread), new PrefixLog(log, "thread " + thread + ": "), pollMillis);
             reader.runner = new Thread(() -> {
                 try {

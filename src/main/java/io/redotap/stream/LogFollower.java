@@ -34,6 +34,10 @@ final class LogFollower {
 
         /** 다음에 읽을 묶음이 sequence 의 block 에서 시작할 때, 읽지 않고 끝낼지. 로그를 한 번 연 뒤부터 묻는다. */
         boolean stop(long sequence, long block);
+
+        /** 읽을 차례인 sequence 의 로그가 아직 없다. 기다리는 동안 확인할 때마다 부른다. */
+        default void missing(long sequence) throws IOException, SQLException {
+        }
     }
 
     private final LogFinder finder;
@@ -120,6 +124,9 @@ final class LogFollower {
                 path = null;
                 log.println("moving to sequence " + sequence);
             } else if (!progress) {
+                if (path == null) {
+                    handler.missing(sequence);
+                }
                 Thread.sleep(pollMillis);
             }
             if (Thread.interrupted()) {

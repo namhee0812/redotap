@@ -112,4 +112,25 @@ class ThreadMergerTest {
         assertEquals(1, merger.lateRecords());
         assertThrows(IllegalArgumentException.class, () -> merger.add(3, lwn(1)));
     }
+
+    @Test
+    void confirmingAClosedThreadLetsTheOtherThreadOut() throws Exception {
+        ThreadMerger merger = new ThreadMerger(List.of(1, 2));
+        merger.add(1, lwn(10, 10, 20, 30));
+        drain(merger);
+        assertEquals(List.of(), out);
+        merger.confirm(2, 20);
+        drain(merger);
+        // 번호가 큰 스레드가 20 까지 확정됐으니 20 까지 나간다.
+        assertEquals(List.of("1:10", "1:20"), out);
+        merger.confirm(2, 15);
+        drain(merger);
+        assertEquals(List.of("1:10", "1:20"), out);
+        // 다시 열린 스레드의 레코드는 확정한 값보다 뒤다.
+        merger.add(2, lwn(25, 25));
+        merger.add(2, lwn(31));
+        drain(merger);
+        assertEquals(List.of("1:10", "1:20", "2:25", "1:30"), out);
+        assertEquals(0, merger.lateRecords());
+    }
 }

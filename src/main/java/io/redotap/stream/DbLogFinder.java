@@ -36,6 +36,13 @@ public final class DbLogFinder implements LogFinder {
     private static final String SQL_THREADS = "SELECT THREAD# FROM V$THREAD WHERE ENABLED <> 'DISABLED' ORDER BY THREAD#";
     private static final String SQL_OLDEST_OPEN_ALL = "SELECT NVL(MIN(START_SCN), 0) FROM GV$TRANSACTION WHERE START_SCN > 0";
 
+    private static final String SQL_NOW = "SELECT CURRENT_SCN FROM V$DATABASE";
+    private static final String SQL_THREAD_STATUS = "SELECT STATUS FROM V$THREAD WHERE THREAD# = 1";
+    private static final String SQL_LOGS_FROM = "SELECT COUNT(*) FROM ("
+            + "SELECT SEQUENCE# FROM V$LOG WHERE THREAD# = 1 AND SEQUENCE# >= ?"
+            + " UNION ALL SELECT SEQUENCE# FROM V$ARCHIVED_LOG WHERE THREAD# = 1 AND SEQUENCE# >= ?"
+            + " AND RESETLOGS_CHANGE# = " + THIS_INCARNATION + ")";
+
     private final String url;
     private final String user;
     private final String password;
@@ -78,6 +85,31 @@ public final class DbLogFinder implements LogFinder {
     @Override
     public DbLogFinder forThread(int thread) {
         return new DbLogFinder(url, user, password, asm == null ? null : asm.another(), thread, true);
+    }
+
+    /** 조회 순서가 뜻을 만든다. 현재 SCN 을 먼저 읽고, 그 뒤에 닫혔는지와 남은 로그가 없는지를 본다. */
+    @Override
+    public long closedScn(long sequence) throws SQLException {
+        try (Connection conn = DriverManager.getConnection(url, user, password)) {
+            long now;
+            try (PreparedStatement st = conn.prepareStatement(SQL_NOW); ResultSet rs = st.executeQuery()) {
+                rs.next();
+                now = rs.getLong(1);
+            }
+            try (PreparedStatement st = conn.prepareStatement(ofThread(SQL_THREAD_STATUS)); ResultSet rs = st.executeQuery()) {
+                if (!rs.next() || !"CLOSED".equals(rs.getString(1))) {
+                    return -1;
+                }
+            }
+            try (PreparedStatement st = conn.prepareStatement(ofThread(SQL_LOGS_FROM))) {
+                st.setLong(1, sequence);
+                st.setLong(2, sequence);
+                try (ResultSet rs = st.executeQuery()) {
+                    rs.next();
+                    return rs.getLong(1) == 0 ? now : -1;
+                }
+            }
+        }
     }
 
     private String ofThread(String sql) {

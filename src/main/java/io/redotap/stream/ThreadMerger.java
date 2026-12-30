@@ -77,6 +77,18 @@ public final class ThreadMerger {
     }
 
     /** thread 에서 더 오지 않는다. 다른 스레드가 이 스레드를 기다리지 않게 된다. */
+    /**
+     * 레코드 없이 확정 SCN 만 올린다. 닫힌 스레드가 이 SCN 아래로는 더 쓰지 않는다는 것을 바깥에서 확인했을 때 쓴다.
+     * 낮은 값은 무시한다.
+     */
+    public void confirm(int thread, long scn) {
+        Input in = input(thread);
+        if (!in.started || Long.compareUnsigned(scn, in.confirmed) > 0) {
+            in.confirmed = scn;
+            in.started = true;
+        }
+    }
+
     public void end(int thread) {
         input(thread).ended = true;
     }
