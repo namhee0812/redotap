@@ -61,6 +61,11 @@ final class ThreadReaders implements AutoCloseable {
         long askedAt;
         /** 인스턴스가 답한 SCN 과 그 답을 받은 때. 새 묶음이 오면 버린다. */
         final java.util.ArrayDeque<long[]> answers = new java.util.ArrayDeque<>();
+        /** 묻는 스레드가 받아 온 답. {SCN, 받은 때, 물을 때의 round}. */
+        final java.util.concurrent.ConcurrentLinkedQueue<long[]> arrived = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        final java.util.concurrent.atomic.AtomicBoolean asking = new java.util.concurrent.atomic.AtomicBoolean();
+        /** 받아 둔 답을 버릴 때마다 오른다. 그 전에 물은 것의 답은 쓰지 않는다. */
+        volatile long round;
         volatile boolean finished;
 
         final LogFinder finder;
@@ -82,7 +87,7 @@ final class ThreadReaders implements AutoCloseable {
         @Override
         public void lwn(long sequence, long block, Lwn lwn) throws IOException {
             wroteAt = System.nanoTime();
-            answers.clear();
+            forget();
             put(new Read(lwn));
         }
 
@@ -96,11 +101,16 @@ final class ThreadReaders implements AutoCloseable {
             long now = System.nanoTime();
             if (partial) {
                 wroteAt = now;
-                answers.clear();
+                forget();
                 return;
             }
             if (now - wroteAt < QUIET_AFTER_NANOS) {
                 return;
+            }
+            for (long[] a = arrived.poll(); a != null; a = arrived.poll()) {
+                if (a[2] == round) {
+                    answers.addLast(a);
+                }
             }
             // 방금 로그를 끝까지 읽고도 새 묶음이 없었다. 충분히 묵은 답 가운데 가장 새것을 쓴다.
             long settled = -1;
@@ -110,18 +120,35 @@ final class ThreadReaders implements AutoCloseable {
             if (settled >= 0 && queue.isEmpty()) {
                 put(new Quiet(settled));
             }
-            if (now - askedAt >= ASK_EVERY_NANOS) {
+            // 내려가는 인스턴스에는 답이 수십 초 걸릴 수 있다. 읽기가 그것을 기다리지 않게 따로 묻고, 앞의 것이 끝나야 다시 묻는다.
+            if (now - askedAt >= ASK_EVERY_NANOS && asking.compareAndSet(false, true)) {
                 askedAt = now;
-                long scn = finder.instanceScn();
-                if (scn >= 0) {
-                    answers.addLast(new long[] {scn, System.nanoTime()});
-                }
+                long asked = round;
+                Thread asker = new Thread(() -> {
+                    try {
+                        long scn = finder.instanceScn();
+                        if (scn >= 0) {
+                            arrived.add(new long[] {scn, System.nanoTime(), asked});
+                        }
+                    } catch (SQLException | RuntimeException e) {
+                        // 답을 못 받은 것으로 한다.
+                    } finally {
+                        asking.set(false);
+                    }
+                }, "redotap-ask-" + thread);
+                asker.setDaemon(true);
+                asker.start();
             }
+        }
+
+        private void forget() {
+            answers.clear();
+            round++;
         }
 
         @Override
         public void missing(long sequence) throws IOException, SQLException {
-            answers.clear();
+            forget();
             long now = System.nanoTime();
             // 앞서 넣은 것을 아직 가져가지 않았으면 묻지 않는다. 오래된 값이 쌓이지 않게 한다.
             if (now - checkedAt < CLOSED_CHECK_NANOS || !queue.isEmpty()) {

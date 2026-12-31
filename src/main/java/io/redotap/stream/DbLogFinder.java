@@ -51,6 +51,8 @@ public final class DbLogFinder implements LogFinder {
     private final String password;
     private final AsmAccess asm;
     private final int thread;
+    /** 되풀이하는 조회에 쓰는 접속. 스레드가 여럿인 DB 의 한 스레드를 볼 때만 잡아 둔다. */
+    private Connection kept;
     /** 스레드가 여럿인 DB 의 한 스레드를 보는 것인지. 그때는 열린 트랜잭션을 모든 인스턴스에서 찾는다. */
     private final boolean oneOfMany;
 
@@ -107,24 +109,69 @@ public final class DbLogFinder implements LogFinder {
     /** 조회 순서가 뜻을 만든다. 현재 SCN 을 먼저 읽고, 그 뒤에 닫혔는지와 남은 로그가 없는지를 본다. */
     @Override
     public long closedScn(long sequence) throws SQLException {
-        try (Connection conn = DriverManager.getConnection(url, user, password)) {
-            long now;
-            try (PreparedStatement st = conn.prepareStatement(SQL_NOW); ResultSet rs = st.executeQuery()) {
+        return polled(conn -> closedScn(conn, sequence));
+    }
+
+    private long closedScn(Connection conn, long sequence) throws SQLException {
+        long now;
+        try (PreparedStatement st = conn.prepareStatement(SQL_NOW); ResultSet rs = st.executeQuery()) {
+            rs.next();
+            now = rs.getLong(1);
+        }
+        try (PreparedStatement st = conn.prepareStatement(ofThread(SQL_THREAD_STATUS)); ResultSet rs = st.executeQuery()) {
+            if (!rs.next() || !"CLOSED".equals(rs.getString(1))) {
+                return -1;
+            }
+        }
+        try (PreparedStatement st = conn.prepareStatement(ofThread(SQL_LOGS_FROM))) {
+            st.setLong(1, sequence);
+            st.setLong(2, sequence);
+            try (ResultSet rs = st.executeQuery()) {
                 rs.next();
-                now = rs.getLong(1);
+                return rs.getLong(1) == 0 ? now : -1;
             }
-            try (PreparedStatement st = conn.prepareStatement(ofThread(SQL_THREAD_STATUS)); ResultSet rs = st.executeQuery()) {
-                if (!rs.next() || !"CLOSED".equals(rs.getString(1))) {
-                    return -1;
-                }
+        }
+    }
+
+    private interface Query<T> {
+        T run(Connection conn) throws SQLException;
+    }
+
+    /**
+     * 로그를 기다리며 되풀이하는 조회를 돌린다. 스레드가 여럿인 DB 에서는 접속 하나를 잡아 두고 쓴다.
+     * 한 인스턴스가 내려가는 동안에는 새 접속이 수십 초 걸려, 그때마다 새로 맺으면 닫힌 스레드를 알아채지 못한다.
+     * 잡아 둔 접속이 끊겨 있었으면 새로 맺어 한 번 더 해 본다.
+     */
+    private <T> T polled(Query<T> query) throws SQLException {
+        if (!oneOfMany) {
+            try (Connection conn = DriverManager.getConnection(url, user, password)) {
+                return query.run(conn);
             }
-            try (PreparedStatement st = conn.prepareStatement(ofThread(SQL_LOGS_FROM))) {
-                st.setLong(1, sequence);
-                st.setLong(2, sequence);
-                try (ResultSet rs = st.executeQuery()) {
-                    rs.next();
-                    return rs.getLong(1) == 0 ? now : -1;
-                }
+        }
+        if (kept != null) {
+            try {
+                return query.run(kept);
+            } catch (SQLException e) {
+                drop();
+            }
+        }
+        kept = DriverManager.getConnection(url, user, password);
+        try {
+            return query.run(kept);
+        } catch (SQLException e) {
+            drop();
+            throw e;
+        }
+    }
+
+    private void drop() {
+        Connection conn = kept;
+        kept = null;
+        if (conn != null) {
+            try {
+                conn.close();
+            } catch (SQLException e) {
+                // 이미 끊긴 접속이다.
             }
         }
     }
@@ -148,6 +195,7 @@ public final class DbLogFinder implements LogFinder {
 
     @Override
     public void release() {
+        drop();
         if (asm != null) {
             asm.close();
         }
@@ -203,15 +251,17 @@ public final class DbLogFinder implements LogFinder {
 
     @Override
     public List<Path> find(long sequence) throws SQLException {
+        return polled(conn -> find(conn, sequence));
+    }
+
+    private List<Path> find(Connection conn, long sequence) throws SQLException {
         List<Path> out = new ArrayList<>();
-        try (Connection conn = DriverManager.getConnection(url, user, password)) {
-            for (String sql : new String[] {SQL_ONLINE, SQL_ARCHIVED}) {
-                try (PreparedStatement st = conn.prepareStatement(ofThread(sql))) {
-                    st.setLong(1, sequence);
-                    try (ResultSet rs = st.executeQuery()) {
-                        while (rs.next()) {
-                            out.add(Path.of(rs.getString(1)));
-                        }
+        for (String sql : new String[] {SQL_ONLINE, SQL_ARCHIVED}) {
+            try (PreparedStatement st = conn.prepareStatement(ofThread(sql))) {
+                st.setLong(1, sequence);
+                try (ResultSet rs = st.executeQuery()) {
+                    while (rs.next()) {
+                        out.add(Path.of(rs.getString(1)));
                     }
                 }
             }
