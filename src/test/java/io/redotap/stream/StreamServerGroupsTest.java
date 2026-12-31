@@ -191,7 +191,8 @@ class StreamServerGroupsTest {
             assertEquals("pay", stream(other, "pay", 1));
             assertEquals("orders", stream(first, "orders", 5));
             assertEquals("orders", stream(second, "orders", 6));
-            assertEquals(null, readFrame(first));
+            // 보내던 접속은 리셋으로 끊긴다. 받는 쪽이 다시 붙을 오류로 보게 하려는 것이다.
+            org.junit.jupiter.api.Assertions.assertThrows(java.net.SocketException.class, () -> readFrame(first));
             assertEquals(2, runs.get("orders").get());
             assertEquals(1, mostRunning.get("orders").get());
             // 다른 그룹의 접속은 그대로다.

@@ -200,6 +200,9 @@ public final class StreamServer {
                             log.println(tag + "request " + (start ? "START" : "CONTINUE") + " scn=" + from.scn()
                                     + " idx=" + from.idx());
                             writeFrame(out, Proto.encodeResponse(Proto.RESPONSE_REPLICATE));
+                            // 보내기 시작한 접속은 끊길 때 리셋으로 끊기게 한다. 정상으로 닫히면 Debezium 이 다시 붙지 않고 멈춘다.
+                            // 프로세스가 죽어 운영체제가 닫을 때도 같다.
+                            socket.setSoLinger(true, 0);
                             // 이 뒤로 소켓에 쓰는 것은 보내는 스레드뿐이다.
                             sender = new Thread(() -> send(from, out),
                                     channel.name() == null ? "redotap-sender" : "redotap-sender-" + channel.name());
