@@ -314,7 +314,7 @@ public final class Main {
             ActiveLock lock = null;
             if (inTable) {
                 lock = new ActiveLock(config.dbUrl(), config.dbUser(), config.dbPassword(), config.checkpointTable(),
-                        config.checkpointFile().getFileName().toString(), err);
+                        config.checkpointFile().getFileName().toString(), advertised(config), err);
                 try {
                     lock.acquire();
                 } catch (InterruptedException e) {
@@ -405,6 +405,13 @@ public final class Main {
     }
 
     /** 상태를 파일에 두거나, 테이블에 그 파일 이름의 행으로 둔다. */
+    /** 받는 쪽에 알릴 이 서버의 주소. 설정에 없으면 이 서버의 호스트 이름을 쓴다. */
+    private static String advertised(ServeConfig config) throws IOException {
+        String host = config.advertiseHost() != null ? config.advertiseHost()
+                : java.net.InetAddress.getLocalHost().getHostName();
+        return host + ":" + config.port();
+    }
+
     private static Checkpoint checkpoint(ServeConfig config, Path file, boolean inTable, ActiveLock lock)
             throws IOException {
         return inTable ? new Checkpoint(tableStore(config, file, lock)) : new Checkpoint(file);

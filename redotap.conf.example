@@ -53,3 +53,7 @@ checkpoint.file=work/redotap.chk
 # 테이블에 두려면 checkpoint-table.sql 을 db.user 계정으로 먼저 돌린다. 행은 checkpoint.file 의 파일 이름으로 나뉜다.
 #checkpoint.store=auto
 #checkpoint.table=REDOTAP_CHECKPOINT
+
+# 상태를 테이블에 둘 때, 받는 쪽(커넥터)이 이 서버에 붙을 호스트. 잠금을 잡으면 "호스트:port" 를 테이블에 적는다.
+# 안 적으면 이 서버의 호스트 이름을 쓴다. 커넥터 쪽에서 닿는 이름이나 주소로 적는다.
+#advertise.host=rac1

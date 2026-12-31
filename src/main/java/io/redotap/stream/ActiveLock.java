@@ -12,6 +12,7 @@ import java.sql.Statement;
  * 같은 상태를 쓰는 실행 가운데 하나만 일하게 한다. 상태를 두는 테이블의 행 하나에 잠금을 걸고, 건 쪽이 일한다.
  * 잠금은 접속이 살아 있는 동안만 유지되므로 일하던 쪽이 죽으면 기다리던 쪽이 잡는다.
  * 잡을 때마다 번호를 올려 적는다. 상태를 고치는 쪽은 그 번호가 자기 것일 때만 고치므로, 밀려난 쪽이 뒤늦게 덮어쓰지 못한다.
+ * 번호 행에는 잡은 쪽의 주소도 같이 적는다. 밖에서 그 행을 읽으면 지금 일하는 쪽에 붙을 주소를 안다.
  */
 public final class ActiveLock {
 
@@ -31,20 +32,26 @@ public final class ActiveLock {
     private final String table;
     private final String lockRow;
     private final String epochRow;
+    private final String address;
     private final PrintStream log;
     private Connection held;
     /** 잠금을 건 접속과 다른 인스턴스에 맺어 둔 접속. 그 인스턴스가 내려갈 때 바로 다시 잡는 데 쓴다. 없으면 NULL. */
     private Connection spare;
     private long epoch;
 
-    /** @param name 상태 행의 이름. 잠금과 번호는 이 이름에 접미사를 붙인 행에 둔다 */
-    public ActiveLock(String url, String user, String password, String table, String name, PrintStream log) {
+    /**
+     * @param name 상태 행의 이름. 잠금과 번호는 이 이름에 접미사를 붙인 행에 둔다
+     * @param address 받는 쪽이 이 서버에 붙을 주소. "호스트:포트"
+     */
+    public ActiveLock(String url, String user, String password, String table, String name, String address,
+            PrintStream log) {
         this.url = url;
         this.user = user;
         this.password = password;
         this.table = table;
         this.lockRow = name + ".lock";
         this.epochRow = name + ".epoch";
+        this.address = address;
         this.log = log;
     }
 
@@ -93,13 +100,15 @@ public final class ActiveLock {
             Thread.sleep(POLL_MILLIS);
         }
         try (Connection other = open(); PreparedStatement st = other.prepareStatement("UPDATE " + table
-                + " SET START_SEQUENCE = START_SEQUENCE + 1, UPDATED = SYSTIMESTAMP WHERE NAME = ?")) {
-            st.setString(1, epochRow);
+                + " SET START_SEQUENCE = START_SEQUENCE + 1, START_THREADS = ?, UPDATED = SYSTIMESTAMP WHERE NAME = ?")) {
+            st.setString(1, address);
+            st.setString(2, epochRow);
             st.executeUpdate();
             epoch = readEpoch(other);
             other.commit();
         }
-        log.println((waited ? "took the lock " : "holding the lock ") + lockRow + " in " + table + ", epoch " + epoch);
+        log.println((waited ? "took the lock " : "holding the lock ") + lockRow + " in " + table + ", epoch " + epoch
+                + ", advertised as " + address);
         openSpare();
     }
 
