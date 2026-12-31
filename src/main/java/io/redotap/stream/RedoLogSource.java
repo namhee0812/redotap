@@ -361,6 +361,7 @@ public final class RedoLogSource implements MessageSource {
             ThreadMerger merger = new ThreadMerger(List.copyOf(first.keySet()));
             ThreadMerger.Out out = (thread, raw, record) -> process(reading, reading.nanos(raw), record, from, sink);
             Set<Integer> closed = new java.util.HashSet<>();
+            Set<Integer> quiet = new java.util.HashSet<>();
             long late = 0;
             while (true) {
                 int thread = merger.behind();
@@ -373,9 +374,18 @@ public final class RedoLogSource implements MessageSource {
                     }
                     merger.confirm(thread, c.scn());
                     merger.drain(out);
+                } else if (event instanceof ThreadReaders.Quiet q) {
+                    if (quiet.add(thread)) {
+                        log.println("redo thread " + thread + " is open and writes nothing, the others are read on without it");
+                    }
+                    merger.confirm(thread, q.scn());
+                    merger.drain(out);
                 } else {
                     if (closed.remove(thread)) {
                         log.println("redo thread " + thread + " is open again");
+                    }
+                    if (quiet.remove(thread)) {
+                        log.println("redo thread " + thread + " writes again");
                     }
                     merger.add(thread, ((ThreadReaders.Read) event).lwn());
                     merger.drain(out);

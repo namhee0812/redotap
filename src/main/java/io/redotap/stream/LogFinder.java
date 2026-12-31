@@ -40,6 +40,14 @@ public interface LogFinder {
         return -1;
     }
 
+    /**
+     * 이 스레드를 쓰는 인스턴스가 스스로 답한 현재 SCN. 그 인스턴스가 열려 있지 않거나 물을 수 없으면 -1.
+     * 그 인스턴스가 이 뒤에 만드는 redo 의 SCN 은 이 값보다 작지 않다.
+     */
+    default long instanceScn() throws SQLException {
+        return -1;
+    }
+
     /** thread 의 로그만 찾는 것. 읽는 스레드마다 하나씩 만들어 쓴다. */
     default LogFinder forThread(int thread) {
         return this;

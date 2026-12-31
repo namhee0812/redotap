@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit;
 final class ThreadReaders implements AutoCloseable {
 
     /** 읽는 쪽이 넘기는 것. 로그를 새로 연 것, 또는 완성된 묶음 하나. */
-    sealed interface Event permits Opened, Read, Closed {
+    sealed interface Event permits Opened, Read, Closed, Quiet {
     }
 
     /** 읽을 로그가 바뀌었다. 맨 처음 여는 로그에도 온다. */
@@ -34,11 +34,20 @@ final class ThreadReaders implements AutoCloseable {
     record Closed(long scn) implements Event {
     }
 
+    /** 스레드가 열려 있는데 한동안 쓰지 않았다. 그 인스턴스가 scn 아래로는 더 쓰지 않는다. */
+    record Quiet(long scn) implements Event {
+    }
+
     // 스레드마다 미리 읽어 둘 묶음 수.
     private static final int QUEUE_EVENTS = 32;
     private static final long WAIT_MILLIS = 20;
     // 다음 로그가 없을 때 스레드가 닫혔는지 DB 에 묻는 간격.
     private static final long CLOSED_CHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+    // 열린 스레드는 평소 1초마다 쓴다. 이만큼 조용하면 인스턴스에 현재 SCN 을 묻기 시작한다.
+    private static final long QUIET_AFTER_NANOS = TimeUnit.SECONDS.toNanos(2);
+    private static final long ASK_EVERY_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+    // 답을 받고 이만큼 지난 뒤에도 새 묶음이 없어야 그 답을 쓴다. 답보다 작은 SCN 의 redo 가 로그에 내려올 시간이다.
+    private static final long SETTLE_NANOS = TimeUnit.SECONDS.toNanos(3);
     private static final long FIRST_NOTICE_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final long NOTICE_EVERY_NANOS = TimeUnit.SECONDS.toNanos(60);
 
@@ -48,6 +57,10 @@ final class ThreadReaders implements AutoCloseable {
         Thread runner;
         long opened = -1;
         long checkedAt = System.nanoTime();
+        long wroteAt = System.nanoTime();
+        long askedAt;
+        /** 인스턴스가 답한 SCN 과 그 답을 받은 때. 새 묶음이 오면 버린다. */
+        final java.util.ArrayDeque<long[]> answers = new java.util.ArrayDeque<>();
         volatile boolean finished;
 
         final LogFinder finder;
@@ -68,6 +81,8 @@ final class ThreadReaders implements AutoCloseable {
 
         @Override
         public void lwn(long sequence, long block, Lwn lwn) throws IOException {
+            wroteAt = System.nanoTime();
+            answers.clear();
             put(new Read(lwn));
         }
 
@@ -77,7 +92,36 @@ final class ThreadReaders implements AutoCloseable {
         }
 
         @Override
+        public void quiet(long sequence, boolean partial) throws IOException, SQLException {
+            long now = System.nanoTime();
+            if (partial) {
+                wroteAt = now;
+                answers.clear();
+                return;
+            }
+            if (now - wroteAt < QUIET_AFTER_NANOS) {
+                return;
+            }
+            // 방금 로그를 끝까지 읽고도 새 묶음이 없었다. 충분히 묵은 답 가운데 가장 새것을 쓴다.
+            long settled = -1;
+            while (!answers.isEmpty() && now - answers.peekFirst()[1] >= SETTLE_NANOS) {
+                settled = answers.pollFirst()[0];
+            }
+            if (settled >= 0 && queue.isEmpty()) {
+                put(new Quiet(settled));
+            }
+            if (now - askedAt >= ASK_EVERY_NANOS) {
+                askedAt = now;
+                long scn = finder.instanceScn();
+                if (scn >= 0) {
+                    answers.addLast(new long[] {scn, System.nanoTime()});
+                }
+            }
+        }
+
+        @Override
         public void missing(long sequence) throws IOException, SQLException {
+            answers.clear();
             long now = System.nanoTime();
             // 앞서 넣은 것을 아직 가져가지 않았으면 묻지 않는다. 오래된 값이 쌓이지 않게 한다.
             if (now - checkedAt < CLOSED_CHECK_NANOS || !queue.isEmpty()) {

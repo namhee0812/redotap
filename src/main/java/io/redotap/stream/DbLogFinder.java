@@ -36,6 +36,9 @@ public final class DbLogFinder implements LogFinder {
     private static final String SQL_THREADS = "SELECT THREAD# FROM V$THREAD WHERE ENABLED <> 'DISABLED' ORDER BY THREAD#";
     private static final String SQL_OLDEST_OPEN_ALL = "SELECT NVL(MIN(START_SCN), 0) FROM GV$TRANSACTION WHERE START_SCN > 0";
 
+    private static final String SQL_INSTANCE_NOW = "SELECT D.CURRENT_SCN FROM GV$DATABASE D JOIN GV$INSTANCE I ON I.INST_ID = D.INST_ID"
+            + " WHERE I.THREAD# = 1 AND I.STATUS = 'OPEN'";
+    private static final int ASK_TIMEOUT_SECONDS = 5;
     private static final String SQL_NOW = "SELECT CURRENT_SCN FROM V$DATABASE";
     private static final String SQL_THREAD_STATUS = "SELECT STATUS FROM V$THREAD WHERE THREAD# = 1";
     private static final String SQL_LOGS_FROM = "SELECT COUNT(*) FROM ("
@@ -85,6 +88,20 @@ public final class DbLogFinder implements LogFinder {
     @Override
     public DbLogFinder forThread(int thread) {
         return new DbLogFinder(url, user, password, asm == null ? null : asm.another(), thread, true);
+    }
+
+    /** 답이 제때 오지 않으면 모르는 것으로 한다. 기동 중이거나 내려가는 인스턴스가 그렇다. */
+    @Override
+    public long instanceScn() {
+        try (Connection conn = DriverManager.getConnection(url, user, password);
+                PreparedStatement st = conn.prepareStatement(SQL_INSTANCE_NOW.replace("I.THREAD# = 1", "I.THREAD# = " + thread))) {
+            st.setQueryTimeout(ASK_TIMEOUT_SECONDS);
+            try (ResultSet rs = st.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : -1;
+            }
+        } catch (SQLException e) {
+            return -1;
+        }
     }
 
     /** 조회 순서가 뜻을 만든다. 현재 SCN 을 먼저 읽고, 그 뒤에 닫혔는지와 남은 로그가 없는지를 본다. */

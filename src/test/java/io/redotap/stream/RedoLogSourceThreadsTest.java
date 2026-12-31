@@ -52,6 +52,8 @@ class RedoLogSourceThreadsTest {
     private final ByteArrayOutputStream logBytes = new ByteArrayOutputStream();
     /** 0 이상이면 스레드 2 가 닫혀 있고, 시퀀스 8 부터의 로그가 없을 때 이 값을 DB 의 현재 SCN 으로 답한다. */
     private volatile long closedNow = -1;
+    /** 0 이상이면 스레드 2 의 인스턴스가 열려 있고 현재 SCN 을 이 값으로 답한다. */
+    private volatile long instanceNow = -1;
 
     private static SysDictionary dictionary(long scn) {
         SysDictionary dict = new SysDictionary(scn);
@@ -84,6 +86,11 @@ class RedoLogSourceThreadsTest {
             @Override
             public List<Path> find(long sequence) {
                 return files.getOrDefault(thread + "/" + sequence, List.of());
+            }
+
+            @Override
+            public long instanceScn() {
+                return thread == 2 ? instanceNow : -1;
             }
 
             @Override
@@ -307,5 +314,29 @@ class RedoLogSourceThreadsTest {
         }
         // 닫혔다는 확인이 없으면 스레드 2 가 지나간 SCN 까지만 나간다.
         assertEquals(List.of("1012", "1012", "1012", "1022", "1022", "1022"), received);
+    }
+
+    /** 스레드 2 의 로그가 열려 있는데 SCN 1022 뒤로 아무것도 쓰이지 않는다. */
+    private void secondThreadQuiet() throws IOException {
+        RedoFileBuilder one = new RedoFileBuilder();
+        tx(one, 2, 1010, 1);
+        tx(one, 2, 1030, 2);
+        tx(one, 2, 1060, 3);
+        write(one, 1, 10, 1000);
+        RedoFileBuilder two = new RedoFileBuilder();
+        tx(two, 4, 1020, 1);
+        write(two, 2, 7, 1005);
+    }
+
+    @Test
+    void anOpenThreadThatWritesNothingIsPassedWithTheScnItsInstanceGave() throws Exception {
+        secondThreadQuiet();
+        instanceNow = 1040;
+        long began = System.nanoTime();
+        run(checkpoint(), new Resume(1005, 0L), 9);
+        // 인스턴스가 1040 이라고 답했으니 1032 까지 나가고 1062 는 남는다.
+        assertEquals(List.of("1012", "1012", "1012", "1022", "1022", "1022", "1032", "1032", "1032"), received);
+        assertTrue(System.nanoTime() - began >= 4_500_000_000L, "the answer was used before it had settled");
+        assertTrue(logBytes.toString().contains("redo thread 2 is open and writes nothing"), logBytes.toString());
     }
 }

@@ -38,6 +38,13 @@ final class LogFollower {
         /** 읽을 차례인 sequence 의 로그가 아직 없다. 기다리는 동안 확인할 때마다 부른다. */
         default void missing(long sequence) throws IOException, SQLException {
         }
+
+        /**
+         * 쓰이고 있는 로그를 끝까지 읽었는데 새 묶음이 없었다. 확인할 때마다 부른다.
+         * partial 이면 쓰이다 만 묶음이 있어 완성되기를 기다리는 중이다.
+         */
+        default void quiet(long sequence, boolean partial) throws IOException, SQLException {
+        }
     }
 
     private final LogFinder finder;
@@ -126,6 +133,8 @@ final class LogFollower {
             } else if (!progress) {
                 if (path == null) {
                     handler.missing(sequence);
+                } else if (!closed) {
+                    handler.quiet(sequence, partial);
                 }
                 Thread.sleep(pollMillis);
             }
