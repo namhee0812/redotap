@@ -5,6 +5,7 @@ import io.redotap.cli.Outcome;
 import io.redotap.cli.RecordsCommand;
 import io.redotap.cli.EventsCommand;
 import io.redotap.stream.Checkpoint;
+import io.redotap.stream.TableCheckpointStore;
 import io.redotap.stream.MessageSource;
 import io.redotap.stream.DbDictionarySource;
 import io.redotap.stream.DbLogFinder;
@@ -33,6 +34,8 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -281,6 +284,31 @@ public final class Main {
                 }
                 err.println("redo threads " + redoThreads + " are read and merged in SCN order");
             }
+            boolean inTable = config.checkpointStore().equals("table");
+            if (config.checkpointStore().equals("auto")) {
+                try (Connection conn = DriverManager.getConnection(config.dbUrl(), config.dbUser(), config.dbPassword());
+                        Statement st = conn.createStatement();
+                        ResultSet rs = st.executeQuery("SELECT VALUE FROM V$PARAMETER WHERE NAME = 'cluster_database'")) {
+                    inTable = rs.next() && "TRUE".equalsIgnoreCase(rs.getString(1));
+                } catch (SQLException e) {
+                    err.println("error: cannot tell whether the database is a cluster (" + e.getMessage().strip()
+                            + "), set checkpoint.store to file or table");
+                    return Outcome.EXIT_ERROR;
+                }
+            }
+            if (inTable) {
+                try {
+                    tableStore(config, config.checkpointFile()).check();
+                } catch (SQLException e) {
+                    err.println("error: checkpoint table " + config.checkpointTable() + " cannot be read as " + config.dbUser()
+                            + " (" + e.getMessage().strip() + "). Create it with checkpoint-table.sql"
+                            + (config.checkpointStore().equals("auto")
+                                    ? ", or set checkpoint.store=file to keep the checkpoint in a file of this host" : ""));
+                    return Outcome.EXIT_ERROR;
+                }
+                err.println("checkpoint is kept in table " + config.checkpointTable() + ", row "
+                        + config.checkpointFile().getFileName());
+            }
             // 실행 스크립트를 거치지 않고 띄우면 두 값이 다를 수 있다.
             long heap = Runtime.getRuntime().maxMemory();
             long swapBytes = config.memorySwapMb() > 0 ? (long) config.memorySwapMb() << 20 : heap / SWAP_DIVISOR;
@@ -288,7 +316,7 @@ public final class Main {
                     + " MB, transactions move to " + config.swapPath() + " above " + (swapBytes >> 20) + " MB");
             List<StreamServer.Channel> channels = new ArrayList<>();
             if (config.groups().isEmpty()) {
-                channels.add(channel(config, null, config.tables(), config.checkpointFile(),
+                channels.add(channel(config, null, config.tables(), config.checkpointFile(), inTable,
                         new TxSwap(config.swapPath(), swapBytes), err));
             } else {
                 int cores = Runtime.getRuntime().availableProcessors();
@@ -303,13 +331,13 @@ public final class Main {
                     if (config.heartbeatTable() != null) {
                         tables.add(config.heartbeatTable());
                     }
-                    filters.put(group.name(), new TableFilter(config.owners(), tables));
+                    filters.put(group.name(), new TableFilter(config.owners(), tables).without(checkpointTable(config)));
                 }
                 Path file = config.checkpointFile();
                 SharedReader shared = new SharedReader(
                         finder(config),
                         new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
-                        new Checkpoint(file.resolveSibling(file.getFileName() + ".shared")), config.owners(), filters,
+                        checkpoint(config, file.resolveSibling(file.getFileName() + ".shared"), inTable), config.owners(), filters,
                         new PrefixLog(err, "shared reader: "), config.pollIntervalMillis(),
                         new TxSwap(config.swapPath(), swapBytes / 2), (long) config.queueMaxMb() << 20);
                 for (ServeConfig.Group group : config.groups()) {
@@ -317,7 +345,7 @@ public final class Main {
                     TableFilter filter = filters.get(group.name());
                     err.println("group " + group.name() + ": " + filter.tables().size() + " tables, checkpoint " + checkpointFile);
                     PrintStream log = new PrefixLog(err, "group " + group.name() + ": ");
-                    Checkpoint checkpoint = new Checkpoint(checkpointFile);
+                    Checkpoint checkpoint = checkpoint(config, checkpointFile, inTable);
                     RedoLogSource own = new RedoLogSource(
                             finder(config),
                             new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
@@ -349,13 +377,30 @@ public final class Main {
 
     /** 테이블 묶음 하나를 따로 읽어 보내는 채널. */
     private static StreamServer.Channel channel(ServeConfig config, String name, List<String> tables, Path checkpointFile,
-            TxSwap swap, PrintStream log) throws IOException {
-        Checkpoint checkpoint = new Checkpoint(checkpointFile);
+            boolean inTable, TxSwap swap, PrintStream log) throws IOException {
+        Checkpoint checkpoint = checkpoint(config, checkpointFile, inTable);
         MessageSource source = new RedoLogSource(
                 finder(config),
                 new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
-                checkpoint, new TableFilter(config.owners(), tables), log, config.pollIntervalMillis(), swap);
+                checkpoint, new TableFilter(config.owners(), tables).without(checkpointTable(config)), log,
+                config.pollIntervalMillis(), swap);
         return new StreamServer.Channel(name, source, checkpoint);
+    }
+
+    /** 상태를 파일에 두거나, 테이블에 그 파일 이름의 행으로 둔다. */
+    private static Checkpoint checkpoint(ServeConfig config, Path file, boolean inTable) throws IOException {
+        return inTable ? new Checkpoint(tableStore(config, file)) : new Checkpoint(file);
+    }
+
+    private static TableCheckpointStore tableStore(ServeConfig config, Path file) {
+        return new TableCheckpointStore(config.dbUrl(), config.dbUser(), config.dbPassword(), config.checkpointTable(),
+                file.getFileName().toString());
+    }
+
+    /** 상태를 두는 테이블의 "소유자.테이블". 소유자를 적지 않았으면 접속 계정이다. 이 테이블의 변경은 내보내지 않는다. */
+    private static String checkpointTable(ServeConfig config) {
+        String table = config.checkpointTable();
+        return table.contains(".") ? table : config.dbUser().toUpperCase(java.util.Locale.ROOT) + "." + table;
     }
 
     private static int runRows(String[] args, PrintStream out, PrintStream err, Function<String, String> env) {

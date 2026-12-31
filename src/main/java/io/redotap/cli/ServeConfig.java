@@ -33,11 +33,13 @@ import java.util.function.Function;
  * @param groupsMax 둘 수 있는 그룹 수. 그룹이 없으면 0 일 수 있다
  * @param heartbeatTable 모든 그룹에 보내는 테이블("소유자.테이블"). 없으면 null
  * @param queueMaxMb 그룹 하나가 아직 보내지 못한 것을 이만큼(MB)까지 들고 있는다
+ * @param checkpointStore 다시 시작할 상태를 두는 곳. "file", "table", 또는 DB 를 보고 고르는 "auto"
+ * @param checkpointTable 상태를 테이블에 둘 때의 테이블 이름. 소유자를 붙여도 된다
  */
 public record ServeConfig(int port, Path checkpointFile, String dbUrl, String dbUser, String dbPassword,
         List<String> owners, List<String> tables, long pollIntervalMillis, int memoryMaxMb, int memorySwapMb,
         Path swapPath, List<Group> groups, int groupsMax, String heartbeatTable, int queueMaxMb,
-        String asmUrl, String asmUser, String asmPassword) {
+        String asmUrl, String asmUser, String asmPassword, String checkpointStore, String checkpointTable) {
 
     /**
      * 커넥터 하나가 받는 테이블 묶음.
@@ -63,12 +65,16 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
     private static final int MAX_MEMORY_MB = 1_048_576;
     private static final Pattern MEMORY = Pattern.compile("(\\d+)\\s*(|M|MB|G|GB)", Pattern.CASE_INSENSITIVE);
 
+    public static final String DEFAULT_CHECKPOINT_TABLE = "REDOTAP_CHECKPOINT";
+    private static final Set<String> CHECKPOINT_STORES = Set.of("auto", "file", "table");
+    private static final Pattern TABLE_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9_$#]*(\\.[A-Za-z][A-Za-z0-9_$#]*)?");
+
     public static final String PASSWORD_ENV = "REDOTAP_DB_PASSWORD";
     public static final String ASM_PASSWORD_ENV = "REDOTAP_ASM_PASSWORD";
 
     private static final Set<String> KEYS = Set.of("port", "checkpoint.file", "db.url", "db.user",
             "db.password", "owners", "tables", "poll.interval.ms", "memory.max", "memory.swap", "swap.path", "groups.max",
-            "heartbeat.table", "queue.max", "asm.url", "asm.user", "asm.password");
+            "heartbeat.table", "queue.max", "asm.url", "asm.user", "asm.password", "checkpoint.store", "checkpoint.table");
 
     /** 설정이 잘못됐을 때. 메시지는 그대로 사용자에게 보여 준다. */
     public static final class InvalidConfigException extends Exception {
@@ -207,9 +213,17 @@ public record ServeConfig(int port, Path checkpointFile, String dbUrl, String db
                 checkPrivate(file);
             }
         }
+        String store = p.getProperty("checkpoint.store", "auto").trim().toLowerCase(Locale.ROOT);
+        if (!CHECKPOINT_STORES.contains(store)) {
+            throw new InvalidConfigException("checkpoint.store in " + file + " must be auto, file or table: " + store);
+        }
+        String table = p.getProperty("checkpoint.table", DEFAULT_CHECKPOINT_TABLE).trim().toUpperCase(Locale.ROOT);
+        if (!TABLE_NAME.matcher(table).matches()) {
+            throw new InvalidConfigException("checkpoint.table in " + file + " is not a table name: " + table);
+        }
         return new ServeConfig(port, base.resolve(required(p, file, "checkpoint.file")), required(p, file, "db.url"),
                 required(p, file, "db.user"), password, owners, tables, poll, memory, swapMb, swapPath,
-                groups, groupsMax, heartbeat, queueMb, asmUrl, asmUser, asmPassword);
+                groups, groupsMax, heartbeat, queueMb, asmUrl, asmUser, asmPassword, store, table);
     }
 
     /** "group.이름" 줄들을 이름 순으로 읽는다. 한 테이블은 한 그룹에만 들 수 있다. 테이블의 소유자를 owners 에 더한다. */

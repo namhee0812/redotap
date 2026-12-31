@@ -13,6 +13,8 @@ public final class TableFilter {
     private final Set<String> owners;
     private final Set<String> tables;
     private boolean none;
+    /** 고르지 않는 테이블("소유자.테이블"). */
+    private final Set<String> never = new LinkedHashSet<>();
 
     /**
      * @param owners 대상 소유자
@@ -44,7 +46,14 @@ public final class TableFilter {
         return tables;
     }
 
+    /** 이 테이블은 조건에 맞아도 고르지 않게 한다. */
+    public TableFilter without(String table) {
+        never.add(table);
+        return this;
+    }
+
     public boolean wants(String owner, String name) {
-        return !none && owners.contains(owner) && (tables.isEmpty() || tables.contains(owner + "." + name));
+        return !none && owners.contains(owner) && (tables.isEmpty() || tables.contains(owner + "." + name))
+                && (never.isEmpty() || !never.contains(owner + "." + name));
     }
 }

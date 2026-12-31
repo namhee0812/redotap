@@ -48,3 +48,8 @@ owners=DBZTEST
 
 # 받는 쪽이 확인한 위치와 다시 읽기 시작할 로그 시퀀스를 적는 파일
 checkpoint.file=work/redotap.chk
+
+# 위 상태를 두는 곳. auto(기본)는 DB 가 RAC 면 테이블, 아니면 파일이다. file 이나 table 로 정할 수 있다.
+# 테이블에 두려면 checkpoint-table.sql 을 db.user 계정으로 먼저 돌린다. 행은 checkpoint.file 의 파일 이름으로 나뉜다.
+#checkpoint.store=auto
+#checkpoint.table=REDOTAP_CHECKPOINT
