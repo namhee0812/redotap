@@ -31,6 +31,9 @@ public final class TableCheckpointStore implements Checkpoint.Store {
     private Connection kept;
     /** 테이블에 있는 행의 시작 시퀀스. 행이 없으면 NULL. */
     private Long stored;
+    /** 일하는 쪽을 가리는 번호가 적힌 행과, 이 프로세스가 받은 번호. 가리지 않으면 NULL. */
+    private String epochRow;
+    private long epoch;
 
     /**
      * @param table 테이블 이름. 소유자를 붙여도 된다
@@ -45,6 +48,13 @@ public final class TableCheckpointStore implements Checkpoint.Store {
         this.password = password;
         this.table = table;
         this.name = name;
+    }
+
+    /** 그 행의 번호가 epoch 일 때만 상태를 고치게 한다. 다른 실행이 이어받아 번호를 올린 뒤에는 고치지 못한다. */
+    public TableCheckpointStore fencedBy(String epochRow, long epoch) {
+        this.epochRow = epochRow;
+        this.epoch = epoch;
+        return this;
     }
 
     public static boolean validTable(String table) {
@@ -151,6 +161,11 @@ public final class TableCheckpointStore implements Checkpoint.Store {
     @Override
     public synchronized void save(Checkpoint.Saved state, byte[] dictionary) throws IOException {
         with(conn -> {
+            if (epochRow != null && !holdEpoch(conn)) {
+                conn.rollback();
+                throw new IOException("another redotap took over: epoch in row " + epochRow + " of table " + table
+                        + " is not " + epoch + " any more");
+            }
             int rows = stored == null ? insert(conn, state, dictionary) : update(conn, state, dictionary);
             if (rows == 1) {
                 conn.commit();
@@ -167,6 +182,18 @@ public final class TableCheckpointStore implements Checkpoint.Store {
             stored = state.sequence();
             return null;
         });
+    }
+
+    /** 번호 행을 이 트랜잭션이 끝날 때까지 잡아 둔다. 이어받는 쪽이 번호를 올리는 것과 이 저장이 겹치지 않는다. */
+    private boolean holdEpoch(Connection conn) throws SQLException {
+        try (PreparedStatement st = conn.prepareStatement("SELECT 1 FROM " + table
+                + " WHERE NAME = ? AND START_SEQUENCE = ? FOR UPDATE")) {
+            st.setString(1, epochRow);
+            st.setLong(2, epoch);
+            try (ResultSet rs = st.executeQuery()) {
+                return rs.next();
+            }
+        }
     }
 
     private int insert(Connection conn, Checkpoint.Saved state, byte[] dictionary) throws SQLException {

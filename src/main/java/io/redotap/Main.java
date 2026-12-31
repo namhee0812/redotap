@@ -4,6 +4,7 @@ import io.redotap.cli.DictCommand;
 import io.redotap.cli.Outcome;
 import io.redotap.cli.RecordsCommand;
 import io.redotap.cli.EventsCommand;
+import io.redotap.stream.ActiveLock;
 import io.redotap.stream.Checkpoint;
 import io.redotap.stream.TableCheckpointStore;
 import io.redotap.stream.MessageSource;
@@ -298,7 +299,7 @@ public final class Main {
             }
             if (inTable) {
                 try {
-                    tableStore(config, config.checkpointFile()).check();
+                    tableStore(config, config.checkpointFile(), null).check();
                 } catch (SQLException e) {
                     err.println("error: checkpoint table " + config.checkpointTable() + " cannot be read as " + config.dbUser()
                             + " (" + e.getMessage().strip() + "). Create it with checkpoint-table.sql"
@@ -309,6 +310,22 @@ public final class Main {
                 err.println("checkpoint is kept in table " + config.checkpointTable() + ", row "
                         + config.checkpointFile().getFileName());
             }
+            // 같은 상태를 쓰는 다른 실행이 일하고 있으면 여기서 기다린다. 상태는 잠금을 잡은 뒤에 읽는다.
+            ActiveLock lock = null;
+            if (inTable) {
+                lock = new ActiveLock(config.dbUrl(), config.dbUser(), config.dbPassword(), config.checkpointTable(),
+                        config.checkpointFile().getFileName().toString(), err);
+                try {
+                    lock.acquire();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return Outcome.EXIT_ERROR;
+                }
+                lock.watch(() -> {
+                    err.println("error: this redotap does not hold the lock any more, stopping");
+                    Runtime.getRuntime().halt(Outcome.EXIT_ERROR);
+                });
+            }
             // 실행 스크립트를 거치지 않고 띄우면 두 값이 다를 수 있다.
             long heap = Runtime.getRuntime().maxMemory();
             long swapBytes = config.memorySwapMb() > 0 ? (long) config.memorySwapMb() << 20 : heap / SWAP_DIVISOR;
@@ -316,7 +333,7 @@ public final class Main {
                     + " MB, transactions move to " + config.swapPath() + " above " + (swapBytes >> 20) + " MB");
             List<StreamServer.Channel> channels = new ArrayList<>();
             if (config.groups().isEmpty()) {
-                channels.add(channel(config, null, config.tables(), config.checkpointFile(), inTable,
+                channels.add(channel(config, null, config.tables(), config.checkpointFile(), inTable, lock,
                         new TxSwap(config.swapPath(), swapBytes), err));
             } else {
                 int cores = Runtime.getRuntime().availableProcessors();
@@ -337,7 +354,7 @@ public final class Main {
                 SharedReader shared = new SharedReader(
                         finder(config),
                         new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
-                        checkpoint(config, file.resolveSibling(file.getFileName() + ".shared"), inTable), config.owners(), filters,
+                        checkpoint(config, file.resolveSibling(file.getFileName() + ".shared"), inTable, lock), config.owners(), filters,
                         new PrefixLog(err, "shared reader: "), config.pollIntervalMillis(),
                         new TxSwap(config.swapPath(), swapBytes / 2), (long) config.queueMaxMb() << 20);
                 for (ServeConfig.Group group : config.groups()) {
@@ -345,7 +362,7 @@ public final class Main {
                     TableFilter filter = filters.get(group.name());
                     err.println("group " + group.name() + ": " + filter.tables().size() + " tables, checkpoint " + checkpointFile);
                     PrintStream log = new PrefixLog(err, "group " + group.name() + ": ");
-                    Checkpoint checkpoint = checkpoint(config, checkpointFile, inTable);
+                    Checkpoint checkpoint = checkpoint(config, checkpointFile, inTable, lock);
                     RedoLogSource own = new RedoLogSource(
                             finder(config),
                             new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
@@ -377,8 +394,8 @@ public final class Main {
 
     /** 테이블 묶음 하나를 따로 읽어 보내는 채널. */
     private static StreamServer.Channel channel(ServeConfig config, String name, List<String> tables, Path checkpointFile,
-            boolean inTable, TxSwap swap, PrintStream log) throws IOException {
-        Checkpoint checkpoint = checkpoint(config, checkpointFile, inTable);
+            boolean inTable, ActiveLock lock, TxSwap swap, PrintStream log) throws IOException {
+        Checkpoint checkpoint = checkpoint(config, checkpointFile, inTable, lock);
         MessageSource source = new RedoLogSource(
                 finder(config),
                 new DbDictionarySource(config.dbUrl(), config.dbUser(), config.dbPassword(), config.owners()),
@@ -388,13 +405,15 @@ public final class Main {
     }
 
     /** 상태를 파일에 두거나, 테이블에 그 파일 이름의 행으로 둔다. */
-    private static Checkpoint checkpoint(ServeConfig config, Path file, boolean inTable) throws IOException {
-        return inTable ? new Checkpoint(tableStore(config, file)) : new Checkpoint(file);
+    private static Checkpoint checkpoint(ServeConfig config, Path file, boolean inTable, ActiveLock lock)
+            throws IOException {
+        return inTable ? new Checkpoint(tableStore(config, file, lock)) : new Checkpoint(file);
     }
 
-    private static TableCheckpointStore tableStore(ServeConfig config, Path file) {
-        return new TableCheckpointStore(config.dbUrl(), config.dbUser(), config.dbPassword(), config.checkpointTable(),
-                file.getFileName().toString());
+    private static TableCheckpointStore tableStore(ServeConfig config, Path file, ActiveLock lock) {
+        TableCheckpointStore store = new TableCheckpointStore(config.dbUrl(), config.dbUser(), config.dbPassword(),
+                config.checkpointTable(), file.getFileName().toString());
+        return lock == null ? store : store.fencedBy(lock.epochRow(), lock.epoch());
     }
 
     /** 상태를 두는 테이블의 "소유자.테이블". 소유자를 적지 않았으면 접속 계정이다. 이 테이블의 변경은 내보내지 않는다. */
